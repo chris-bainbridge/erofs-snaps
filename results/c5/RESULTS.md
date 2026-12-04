@@ -91,7 +91,7 @@ after the later-boot session marker, **before** the cold read, and is in
 **MiB** (kB/1024).  Full means, medians and bootstrap 95% CIs for every
 metric: `analysis-final.txt` / `analysis-final.json`.  mkfs is the
 gnome-46-2404 payload alone; per-payload data in
-`results/c3/time/mkfs.tsv`.
+`results/c3/mkfs.tsv`.
 
 ### Validity counts (session list from `plan.tsv`)
 

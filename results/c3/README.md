@@ -72,7 +72,7 @@ writes going to the `virtio0` overlay node (3.5-4.7 GB on a first boot,
 
 Per-payload `mkfs` alone (payload streamed once to a tar in the RAM scratch,
 produced image discarded; `c2/mkfs-sweep.sh`, raw data
-`$EROFS_SNAPS_WORK/c3/time/mkfs.tsv`).  Host load1 was 3-9
+`results/c3/mkfs.tsv`).  Host load1 was 3-9
 during the sweep; times are single measurements.
 
 | variant | workers | avahi_890 (1.1 MB) | gtk-common-themes_1535 (92 MB) | gnome-46-2404_184 (616 MB) |
@@ -106,7 +106,8 @@ V4 - level 19 is expensive at C256K.)
    `unsquashfs -d` for the squashfs arms): owner, mode, uid/gid, mtime, rdev,
    symlink target, hardlink content, xattrs incl. `security.capability`.
 2. the three reference payloads regenerated and diffed line by line; the
-   manifests are committed (`equality/<V>-{snapd,core26,gnome-46-2404}-{A,C}.manifest.xz`).
+   manifests are recorded in the per-arm BUILD-RECORD; the raw equality
+   archives are not included.
 
 | variant | converted blobs with empty diff | snapd (606) | core26 (6,935) | gnome-46-2404 (23,641) |
 |---|---|---|---|---|
