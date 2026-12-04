@@ -1,0 +1,41 @@
+# compress hints for arm AH (tiered), used by mkfs.erofs-hintfix with
+#   -zlz4hc,12:zstd,level=15 -C65536 -Efragments,dedupe,ztailpacking
+#
+# Format (mkfs.erofs(1), erofs-utils 1.9.1): <pcluster-bytes> [alg-index] <ERE>
+#   * pcluster 0 means "store this file uncompressed";
+#   * alg index 0 is the FIRST -z algorithm (here lz4hc,12), index 1 the
+#     SECOND (here zstd,level=15);
+#   * matching paths are image-relative WITHOUT the leading slash
+#     ("usr/lib/x86_64-linux-gnu/libz.so.1.2.3"); the first matching line
+#     wins (verified empirically in B.1, results/step6/HINTS-SEMANTICS.md);
+#   * a file matched by no line gets the -C pcluster size and alg index 0.
+#
+# Therefore the order below is significant: already-compressed containers
+# first (so e.g. usr/share/doc/**/*.gz is NOT captured by the `doc` rule),
+# then hot code / small metadata, then bulk assets, and the catch-all last.
+#
+# Classes are the pre-registered Step 6 amendment 1, arm AH:
+#   pcluster 0    uncompressed   .png .jpg .webp .woff2 .gz .xz .zst .zip
+#   4096 lz4hc    ELF executables/.so*, bin/, sbin/, libexec/, and small
+#                 metadata (.svg .desktop .xml .json .py .conf .rules)
+#   65536 zstd    bulk assets (.ja .asar .pak .ttf .otf .dat .db) and
+#                 share/locale, doc, fonts
+#   16384 zstd    everything else (== A9's pcluster, zstd,15)
+
+# 1. Already-compressed containers: store uncompressed.
+0 \.(png|jpg|webp|woff2|gz|xz|zst|zip)$
+
+# 2. Hot code paths and small metadata: 4 KiB pclusters, lz4hc (fast
+#    decompression).  Binaries are recognised by their directory, because a
+#    regexp cannot test the ELF magic.
+4096 0 \.so(\.[0-9]+)*$
+4096 0 ^(usr/)?s?bin/
+4096 0 ^usr/libexec/
+4096 0 \.(svg|desktop|xml|json|py|conf|rules)$
+
+# 3. Bulk assets: 64 KiB pclusters, zstd.
+65536 1 \.(ja|asar|pak|ttf|otf|dat|db)$
+65536 1 (^|/)(share/locale|doc|fonts)(/|$)
+
+# 4. Catch-all: 16 KiB pclusters, zstd (like A9).
+16384 1 .*

@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+*.snap
+*.img
+*.qcow2
+*.bundle

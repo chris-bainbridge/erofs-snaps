@@ -1,0 +1,4 @@
+ubuntu-image: 766ae1c2877314c2bcf3a68ca93f24836c6fe3b0 (3.10.10-5-g766ae1c)
+snapd:        1f33bb10105789a8716092391dd589e7e26f1c73 (erofs-poc)
+go:           go version go1.26.8 linux/amd64
+binary:       c2/bin/ubuntu-image 97403be2f91684c13f072695c2b5aa25b52b98a6280d26926d0b375d86306cc0

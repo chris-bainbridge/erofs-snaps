@@ -1,0 +1,6 @@
+# build outputs, not source
+bin/ubuntu-image
+bin/ubuntu-image.*
+# ... but keep the record of what the binary was built from (Step 9 gate:
+# every build input recorded and rebuildable from the repo).
+!bin/ubuntu-image.provenance

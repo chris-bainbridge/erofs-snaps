@@ -1,0 +1,36 @@
+# compress hints for arm A7 (mixed compression), used by mkfs.erofs
+# 1.9.1 with:  -zzstd,level=15:lz4hc,level=12 -C4096
+#
+# Format (mkfs.erofs(1)): <pcluster-bytes> [algorithm-index] <extended-regex>
+# Paths are matched against the path inside the image without a leading /,
+# e.g. "usr/lib/firefox/libxul.so".  First matching line wins; a pcluster
+# size of 0 means "store this file uncompressed".  Algorithm index 0 is
+# the primary zstd, index 1 is lz4hc.  Anything not matched uses the
+# primary algorithm with the default -C pcluster size (4096).
+#
+# Rules were derived from the actual payload trees (set b, 2026-11-28):
+#   firefox          : 206 MB *.so, 96 MB extensionless ELF (usr/lib/firefox),
+#                      106 MB *.ja (omni.ja zip), 52 MB *.xpi (zip), 76 x *.dic
+#   gnome-core26     : 598 MB ELF in usr/lib/x86_64-linux-gnu, 57 MB usr/bin,
+#                      37 MB mozjs-140/js140, 24 MB *.py, locale LC_COLLATE
+#   mesa-2604        : 349 MB *.so (libLLVM.so.21.1 etc.)
+#   gtk-common-themes: 173 MB *.svg, 68 MB extensionless Xcursor cursors,
+#                      52 MB *.png, 33 MB *.gresource, 10 MB *.cur
+#
+# 1. Already-compressed containers: store uncompressed (no CPU cost, no
+#    size regression).  *.ja is Firefox's zip-based omni.ja, *.xpi and
+#    *.zip are zips, *.gresource is a packed GLib resource blob, *.ani /
+#    *.cur / Xcursor files are pre-compressed image containers.
+0 \.(png|jpe?g|webp|gif|ico|woff2?|gz|xz|zst|ja|zip|xpi|pak|gresource|ani|cur)$
+0 (^|/)cursors/
+
+# 2. Shared libraries: lz4hc (fast decompression, hot code paths).
+4096 1 \.so(\.[0-9]+)*$
+
+# 3. Executables and binary module directories: lz4hc.
+4096 1 ^(usr/)?s?bin/
+4096 1 ^usr/libexec/
+4096 1 ^usr/lib/firefox/[^/]+$
+4096 1 ^usr/lib/[^/]+/mozjs-
+
+# 4. Everything else: primary compressor (zstd,15) with -C4096.

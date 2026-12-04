@@ -1,0 +1,29 @@
+#!/bin/bash
+# c2/bin/mksquashfs -- PATH shim used for the C.2 variant builds.
+#
+# ubuntu-core-desktop's build.sh re-packs the customized base and gadget
+# with mksquashfs.  Putting this shim first in PATH lets a variant build
+# replace exactly those two packs with the variant's container format and
+# flags, without patching build.sh (so the build path stays the stock one).
+#
+# Only the two outputs build.sh names (gadget.snap, custom-core.snap) are
+# intercepted; everything else is passed through to the real mksquashfs.
+set -euo pipefail
+real=${C2_REAL_MKSQUASHFS:-/usr/bin/mksquashfs}
+here=$(cd "$(dirname "$0")" && pwd)
+
+variant=${C2_VARIANT:-V0}
+case "${variant}" in
+V0|"")
+	exec "${real}" "$@"
+	;;
+esac
+
+if [[ $# -ge 2 ]] && [[ -d $1 ]]; then
+	case $(basename "$2") in
+	gadget.snap|custom-core.snap)
+		exec "${here}/../pack-tree.sh" "$1" "$2"
+		;;
+	esac
+fi
+exec "${real}" "$@"
