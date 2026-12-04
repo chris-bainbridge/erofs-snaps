@@ -1,0 +1,1315 @@
+From f6958ce18d2a33cecd7365cf8415c16cd2192cee Mon Sep 17 00:00:00 2001
+From: Chris Bainbridge <chris.bainbridge@canonical.com>
+Date: Sun, 29 Nov 2026 17:15:46 +0000
+Subject: [PATCH 18/27] snap/erofs: add a pure-Go EROFS metadata reader
+
+Reading directory listings, inode metadata and symlink targets through
+erofs-utils meant extracting the whole image to a temporary directory
+for every Walk/Lstat/ListDir, which needs free disk space equal to the
+uncompressed snap and is slow for snapd's hot paths (snap validation
+walks the whole image).
+
+EROFS metadata is not compressed, so it can be read directly from the
+image. Add internal/erofsmeta, written from the on-disk format
+documented in the kernel (fs/erofs/erofs_fs.h and the EROFS on-disk
+documentation), with no code copied from erofs-utils or other readers.
+
+It supports the superblock, compact and extended inodes, inline xattr
+size computation, FLAT_PLAIN and FLAT_INLINE directory data (multiple
+blocks) and symlink targets. Compressed and chunk-based file data is
+reported as metadata only; an inode whose layout this reader cannot
+interpret yields an unsupported-layout error instead of being
+misread. Incompatible features that would change the metadata (48-bit
+addressing, metabox, multi-device images, unknown bits) are refused
+with a clear error.
+
+Every offset and length is validated against the image size, the
+reader uses ReadAt on the file (no mmap) and bounds recursion depth,
+so a corrupted image cannot cause panics or unbounded allocations.
+Tests cover real mkfs.erofs images, inline xattrs, multi-block
+directories, corrupted superblocks/inodes/directory entries and fuzz
+the inode walk and the directory parser.
+---
+ snap/erofs/internal/erofsmeta/erofsmeta.go    | 681 ++++++++++++++++++
+ .../internal/erofsmeta/erofsmeta_test.go      | 584 +++++++++++++++
+ 2 files changed, 1265 insertions(+)
+ create mode 100644 snap/erofs/internal/erofsmeta/erofsmeta.go
+ create mode 100644 snap/erofs/internal/erofsmeta/erofsmeta_test.go
+
+diff --git a/snap/erofs/internal/erofsmeta/erofsmeta.go b/snap/erofs/internal/erofsmeta/erofsmeta.go
+new file mode 100644
+index 0000000000..34a257664b
+--- /dev/null
++++ b/snap/erofs/internal/erofsmeta/erofsmeta.go
+@@ -0,0 +1,681 @@
++// -*- Mode: Go; indent-tabs-mode: t -*-
++
++/*
++ * Copyright (C) 2026 Canonical Ltd
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 3 as
++ * published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ *
++ */
++
++// Package erofsmeta reads the metadata of an EROFS image directly from the
++// image file: the superblock, inodes, directory entries, inline data (as
++// needed for directory entries and symlink targets) and inline extended
++// attribute sizes.
++//
++// It is written from the on-disk format description in the Linux kernel
++// (Documentation/filesystems/erofs.rst and fs/erofs/erofs_fs.h) and
++// https://erofs.docs.kernel.org; no code was copied from erofs-utils or
++// other implementations.
++//
++// The reader deliberately does not decode compressed file data. Compressed
++// inodes are reported with their metadata (mode, size, ...), and reading
++// their content is left to the erofs-utils tools. Directory data and symlink
++// targets are only read when they use the uncompressed flat layouts, which
++// is what mkfs.erofs produces for them; anything else is reported as an
++// unsupported layout instead of being misinterpreted.
++//
++// Every offset and length read from the image is validated against the image
++// size so that a malformed or malicious image cannot cause out-of-bounds
++// reads, panics or unbounded allocations.
++package erofsmeta
++
++import (
++	"encoding/binary"
++	"errors"
++	"fmt"
++	"os"
++	"path"
++	"path/filepath"
++	"strings"
++	"syscall"
++	"time"
++)
++
++const (
++	// MagicOffset is the offset of the superblock in an EROFS image. The
++	// first 1024 bytes are an unused boot area.
++	MagicOffset = 1024
++
++	// SuperMagic is EROFS_SUPER_MAGIC_V1.
++	SuperMagic uint32 = 0xE0F5E1E2
++
++	// superBlockSize is the minimum (and for all images built by
++	// erofs-utils, the actual) superblock size. Extension slots may
++	// follow, they hold no information this reader needs.
++	superBlockSize = 128
++
++	// inodeSlotSize is the unit of inode numbers (nid): inodes are
++	// addressed in 32-byte slots from the metadata area start.
++	inodeSlotSize = 32
++
++	// compactInodeSize and extendedInodeSize are the two on-disk inode
++	// sizes.
++	compactInodeSize  = 32
++	extendedInodeSize = 64
++
++	// xattrIbodyHeaderSize is struct erofs_xattr_ibody_header.
++	xattrIbodyHeaderSize = 12
++
++	// direntSize is struct erofs_dirent.
++	direntSize = 12
++
++	// maxNameLen is NAME_MAX; EROFS cannot store longer names.
++	maxNameLen = 255
++
++	// maxSymlinkSize is the largest symlink target we are willing to
++	// read. The kernel's limit is PATH_MAX (4096); allow some slack for
++	// tooling that stores longer targets.
++	maxSymlinkSize = 64 * 1024
++
++	// maxDepth bounds directory recursion so that a cyclic directory
++	// graph in a corrupt image cannot recurse forever.
++	maxDepth = 4096
++)
++
++// Data layout values of an inode (i_format bits 1-3).
++const (
++	LayoutPlain             uint8 = 0
++	LayoutCompressedFull    uint8 = 1
++	LayoutInline            uint8 = 2
++	LayoutCompressedCompact uint8 = 3
++	LayoutChunkBased        uint8 = 4
++)
++
++// Incompatible feature flags (superblock feature_incompat).
++const (
++	incompatLZ40Padding uint32 = 0x00000001
++	incompatComprCfgs   uint32 = 0x00000002 // also BIG_PCLUSTER
++	incompatChunkedFile uint32 = 0x00000004
++	incompatDeviceTable uint32 = 0x00000008 // also COMPR_HEAD2
++	incompatZtailpack   uint32 = 0x00000010
++	incompatFragments   uint32 = 0x00000020 // also DEDUPE
++	incompatXattrPrefix uint32 = 0x00000040
++	incompat48Bit       uint32 = 0x00000080
++	incompatMetabox     uint32 = 0x00000100
++)
++
++// supportedIncompat are the incompatible features that do not affect the
++// metadata this reader exposes. Compressed file data is read by erofs-utils,
++// and fragments/ztailpacking/dedupe only describe compressed file content;
++// xattr prefixes do not change the size of an inline xattr body.
++//
++// Device tables are handled separately: the bit shares its value with
++// COMPR_HEAD2, which does not affect metadata, so it is only treated as a
++// device table when the superblock says there are extra devices.
++const supportedIncompat = incompatLZ40Padding | incompatComprCfgs |
++	incompatChunkedFile | incompatDeviceTable | incompatZtailpack |
++	incompatFragments | incompatXattrPrefix
++
++// ErrNotExist is returned (wrapped) when a path does not exist in the image.
++var ErrNotExist = errors.New("no such file or directory")
++
++// UnsupportedLayoutError reports an inode whose data layout this reader
++// cannot interpret.
++type UnsupportedLayoutError struct {
++	NID    uint64
++	Layout uint8
++	Why    string
++}
++
++func (e *UnsupportedLayoutError) Error() string {
++	what := fmt.Sprintf("data layout %d", e.Layout)
++	switch e.Layout {
++	case LayoutCompressedFull, LayoutCompressedCompact:
++		what = "compressed data"
++	case LayoutChunkBased:
++		what = "chunk-based data"
++	}
++	return fmt.Sprintf("unsupported EROFS inode layout at nid %d: %s%s", e.NID, what, e.Why)
++}
++
++// File is an open EROFS image.
++type File struct {
++	f    *os.File
++	size int64
++
++	blkBits   uint8
++	blkSize   int64
++	metaStart int64
++	rootNID   uint64
++	epoch     int64
++	buildTime uint32
++	fixedNsec int64
++}
++
++// Open opens the EROFS image at path and reads its superblock.
++func Open(path string) (*File, error) {
++	f, err := os.Open(path)
++	if err != nil {
++		return nil, err
++	}
++	st, err := f.Stat()
++	if err != nil {
++		f.Close()
++		return nil, err
++	}
++	if !st.Mode().IsRegular() {
++		f.Close()
++		return nil, fmt.Errorf("%q is not a regular file", path)
++	}
++	im := &File{f: f, size: st.Size()}
++	if err := im.readSuperblock(); err != nil {
++		f.Close()
++		return nil, err
++	}
++	return im, nil
++}
++
++// Close closes the image.
++func (im *File) Close() error {
++	return im.f.Close()
++}
++
++// BlockSize returns the filesystem block size in bytes.
++func (im *File) BlockSize() int64 {
++	return im.blkSize
++}
++
++// BuildTime returns the build time recorded in the superblock.
++func (im *File) BuildTime() time.Time {
++	return time.Unix(im.epoch+int64(im.buildTime), 0)
++}
++
++func le16(b []byte) uint16 { return binary.LittleEndian.Uint16(b) }
++func le32(b []byte) uint32 { return binary.LittleEndian.Uint32(b) }
++func le64(b []byte) uint64 { return binary.LittleEndian.Uint64(b) }
++
++func (im *File) readSuperblock() error {
++	if im.size < MagicOffset+superBlockSize {
++		return fmt.Errorf("not an EROFS image: too small (%d bytes)", im.size)
++	}
++	sb := make([]byte, superBlockSize)
++	if _, err := im.f.ReadAt(sb, MagicOffset); err != nil {
++		return err
++	}
++	if magic := le32(sb[0:]); magic != SuperMagic {
++		return fmt.Errorf("not an EROFS image: bad magic 0x%08x", magic)
++	}
++	im.blkBits = sb[12]
++	if im.blkBits < 12 || im.blkBits > 16 {
++		return fmt.Errorf("unsupported EROFS block size: 2^%d bytes", im.blkBits)
++	}
++	im.blkSize = int64(1) << im.blkBits
++
++	featureIncompat := le32(sb[80:])
++	extraDevices := le16(sb[86:])
++	if featureIncompat&incompat48Bit != 0 {
++		return fmt.Errorf("unsupported EROFS features (incompatible flags 0x%08x): 48-bit block addresses are not supported", featureIncompat)
++	}
++	if featureIncompat&incompatMetabox != 0 {
++		return fmt.Errorf("unsupported EROFS features (incompatible flags 0x%08x): metabox is not supported", featureIncompat)
++	}
++	if unknown := featureIncompat &^ supportedIncompat; unknown != 0 {
++		return fmt.Errorf("unsupported EROFS features (incompatible flags 0x%08x): unknown features 0x%08x", featureIncompat, unknown)
++	}
++	if featureIncompat&incompatDeviceTable != 0 && extraDevices > 0 {
++		return fmt.Errorf("unsupported EROFS features: multi-device images (%d extra devices)", extraDevices)
++	}
++
++	im.metaStart = int64(le32(sb[40:])) << im.blkBits
++	if im.metaStart < 0 || im.metaStart > im.size {
++		return fmt.Errorf("corrupt EROFS superblock: metadata area at %d is outside the image (%d bytes)", im.metaStart, im.size)
++	}
++	im.rootNID = uint64(le16(sb[14:]))
++	im.epoch = int64(le64(sb[24:]))
++	im.buildTime = le32(sb[108:])
++	im.fixedNsec = int64(le32(sb[32:]))
++	if im.fixedNsec >= int64(time.Second) {
++		return fmt.Errorf("corrupt EROFS superblock: invalid timestamp nanoseconds %d", im.fixedNsec)
++	}
++	return nil
++}
++
++// Inode is the metadata of a single EROFS inode.
++type Inode struct {
++	NID     uint64
++	Mode    uint32 // POSIX mode, including the file type and setuid bits
++	UID     uint32
++	GID     uint32
++	Size    int64
++	ModTime time.Time
++	Nlink   uint32
++
++	layout     uint8
++	startBlk   uint64
++	inlineOff  int64 // absolute offset of the inline data, if any
++	plainBytes int64 // number of bytes stored at startBlk
++}
++
++// DataLayout returns the on-disk data layout of the inode.
++func (in *Inode) DataLayout() uint8 {
++	return in.layout
++}
++
++// IsDir reports whether the inode is a directory.
++func (in *Inode) IsDir() bool {
++	return in.Mode&syscall.S_IFMT == syscall.S_IFDIR
++}
++
++// IsSymlink reports whether the inode is a symlink.
++func (in *Inode) IsSymlink() bool {
++	return in.Mode&syscall.S_IFMT == syscall.S_IFLNK
++}
++
++// IsRegular reports whether the inode is a regular file.
++func (in *Inode) IsRegular() bool {
++	return in.Mode&syscall.S_IFMT == syscall.S_IFREG
++}
++
++// FileMode returns the mode as an os.FileMode.
++func (in *Inode) FileMode() os.FileMode {
++	m := os.FileMode(in.Mode & 0777)
++	switch in.Mode & syscall.S_IFMT {
++	case syscall.S_IFDIR:
++		m |= os.ModeDir
++	case syscall.S_IFLNK:
++		m |= os.ModeSymlink
++	case syscall.S_IFIFO:
++		m |= os.ModeNamedPipe
++	case syscall.S_IFSOCK:
++		m |= os.ModeSocket
++	case syscall.S_IFBLK:
++		m |= os.ModeDevice
++	case syscall.S_IFCHR:
++		m |= os.ModeDevice | os.ModeCharDevice
++	}
++	if in.Mode&syscall.S_ISUID != 0 {
++		m |= os.ModeSetuid
++	}
++	if in.Mode&syscall.S_ISGID != 0 {
++		m |= os.ModeSetgid
++	}
++	if in.Mode&syscall.S_ISVTX != 0 {
++		m |= os.ModeSticky
++	}
++	return m
++}
++
++// Root returns the root directory inode.
++func (im *File) Root() (*Inode, error) {
++	return im.Inode(im.rootNID)
++}
++
++// Inode reads the inode with the given node number.
++func (im *File) Inode(nid uint64) (*Inode, error) {
++	if nid > (1<<48)-1 {
++		return nil, fmt.Errorf("corrupt EROFS image: inode number %d out of range", nid)
++	}
++	off := im.metaStart + int64(nid)*inodeSlotSize
++	// The inode must at least fit its compact form.
++	head := make([]byte, 4)
++	if err := im.readAtBounded(head, off); err != nil {
++		return nil, fmt.Errorf("corrupt EROFS image: inode %d: %v", nid, err)
++	}
++	iFormat := le16(head[0:])
++	iXattrIcount := le16(head[2:])
++	if iFormat&^0x001f != 0 {
++		return nil, fmt.Errorf("corrupt EROFS image: inode %d has unsupported format 0x%04x", nid, iFormat)
++	}
++
++	inodeSize := int64(compactInodeSize)
++	if iFormat&0x1 == 1 {
++		inodeSize = extendedInodeSize
++	}
++	raw := make([]byte, inodeSize)
++	if err := im.readAtBounded(raw, off); err != nil {
++		return nil, fmt.Errorf("corrupt EROFS image: inode %d: %v", nid, err)
++	}
++	xattrSize := int64(0)
++	if iXattrIcount > 0 {
++		xattrSize = xattrIbodyHeaderSize + 4*int64(iXattrIcount-1)
++	}
++
++	in := &Inode{NID: nid}
++	in.layout = uint8(iFormat>>1) & 0x7
++	switch in.layout {
++	case LayoutPlain, LayoutInline, LayoutCompressedFull, LayoutCompressedCompact, LayoutChunkBased:
++	default:
++		return nil, fmt.Errorf("unsupported EROFS inode layout %d at nid %d", in.layout, nid)
++	}
++
++	var size int64
++	var startBlk uint64
++	if inodeSize == extendedInodeSize {
++		in.Mode = uint32(le16(raw[4:]))
++		in.UID = le32(raw[24:])
++		in.GID = le32(raw[28:])
++		size = int64(le64(raw[8:]))
++		in.Nlink = le32(raw[44:])
++		sec := int64(le64(raw[32:]))
++		nsec := int64(le32(raw[40:]))
++		if nsec >= int64(time.Second) {
++			return nil, fmt.Errorf("corrupt EROFS image: inode %d has invalid nanoseconds %d", nid, nsec)
++		}
++		in.ModTime = time.Unix(sec, nsec)
++		startBlk = uint64(le32(raw[16:]))
++	} else {
++		in.Mode = uint32(le16(raw[4:]))
++		nlinkBits := uint32(le16(raw[6:]))
++		if in.Mode&syscall.S_IFMT != syscall.S_IFDIR && iFormat&(1<<4) != 0 {
++			in.Nlink = 1
++		} else {
++			in.Nlink = nlinkBits
++		}
++		size = int64(le32(raw[8:]))
++		in.ModTime = time.Unix(im.epoch+int64(le32(raw[12:])), im.fixedNsec)
++		startBlk = uint64(le32(raw[16:]))
++		in.UID = uint32(le16(raw[24:]))
++		in.GID = uint32(le16(raw[26:]))
++	}
++	if size < 0 {
++		return nil, fmt.Errorf("corrupt EROFS image: inode %d has negative size", nid)
++	}
++	in.Size = size
++	in.startBlk = startBlk
++
++	// Compute where the data is. For the inline layout the last partial
++	// block lives right after the inode and its inline xattrs.
++	nblocks := (size + im.blkSize - 1) / im.blkSize
++	tailBlocks := int64(0)
++	if in.layout == LayoutInline && nblocks > 0 {
++		tailBlocks = 1
++	}
++	in.plainBytes = (nblocks - tailBlocks) * im.blkSize
++	if in.plainBytes < 0 {
++		in.plainBytes = 0
++	}
++	if in.plainBytes > size {
++		in.plainBytes = size
++	}
++	in.inlineOff = off + inodeSize + xattrSize
++	if in.inlineOff > im.size {
++		return nil, fmt.Errorf("corrupt EROFS image: inode %d inline data at %d is outside the image", nid, in.inlineOff)
++	}
++	// The inline data must fit in the image too.
++	if tailBlocks == 1 && in.inlineOff+(size-in.plainBytes) > im.size {
++		return nil, fmt.Errorf("corrupt EROFS image: inode %d inline data is outside the image", nid)
++	}
++	return in, nil
++}
++
++// readAtBounded reads exactly len(p) bytes at off, validating the range
++// against the image size so that no read can go past the end of the image.
++func (im *File) readAtBounded(p []byte, off int64) error {
++	if off < 0 || int64(len(p)) > im.size-off {
++		return fmt.Errorf("read of %d bytes at offset %d is outside the image (%d bytes)", len(p), off, im.size)
++	}
++	_, err := im.f.ReadAt(p, off)
++	return err
++}
++
++// readData copies the inode data range [off, off+len(p)) into p. Only the
++// uncompressed flat layouts are supported.
++func (im *File) readData(in *Inode, p []byte, off int64) error {
++	if off < 0 || int64(len(p)) > in.Size-off {
++		return fmt.Errorf("read of %d bytes at offset %d is outside the inode (%d bytes)", len(p), off, in.Size)
++	}
++	switch in.layout {
++	case LayoutPlain, LayoutInline:
++	default:
++		return &UnsupportedLayoutError{NID: in.NID, Layout: in.layout}
++	}
++	end := off + int64(len(p))
++	pos := int64(0)
++	if off < in.plainBytes {
++		n := minInt64(in.plainBytes, end) - off
++		pa := int64(in.startBlk)<<im.blkBits + off
++		if err := im.readAtBounded(p[:n], pa); err != nil {
++			return fmt.Errorf("corrupt EROFS image: inode %d: %v", in.NID, err)
++		}
++		pos = n
++	}
++	if end > in.plainBytes {
++		ia := in.inlineOff + (off + pos - in.plainBytes)
++		if err := im.readAtBounded(p[pos:], ia); err != nil {
++			return fmt.Errorf("corrupt EROFS image: inode %d: %v", in.NID, err)
++		}
++	}
++	return nil
++}
++
++func minInt64(a, b int64) int64 {
++	if a < b {
++		return a
++	}
++	return b
++}
++
++// Entry is a directory entry.
++type Entry struct {
++	Name string
++	NID  uint64
++}
++
++// ReadDir returns the entries of the directory inode, excluding "." and "..".
++func (im *File) ReadDir(in *Inode) ([]Entry, error) {
++	if !in.IsDir() {
++		return nil, &os.PathError{Op: "readdir", Path: "", Err: syscall.ENOTDIR}
++	}
++	switch in.layout {
++	case LayoutPlain, LayoutInline:
++	default:
++		return nil, &UnsupportedLayoutError{NID: in.NID, Layout: in.layout, Why: " for a directory"}
++	}
++	var entries []Entry
++	if in.Size == 0 {
++		return nil, nil
++	}
++	buf := make([]byte, im.blkSize)
++	for off := int64(0); off < in.Size; off += im.blkSize {
++		n := minInt64(im.blkSize, in.Size-off)
++		if err := im.readData(in, buf[:n], off); err != nil {
++			return nil, err
++		}
++		blockEntries, err := parseDirBlock(buf[:n])
++		if err != nil {
++			return nil, fmt.Errorf("corrupt EROFS image: directory nid %d: %v", in.NID, err)
++		}
++		for _, e := range blockEntries {
++			if e.Name == "." || e.Name == ".." {
++				continue
++			}
++			entries = append(entries, e)
++		}
++	}
++	return entries, nil
++}
++
++func parseDirBlock(buf []byte) ([]Entry, error) {
++	if len(buf) < direntSize {
++		return nil, fmt.Errorf("directory block too short (%d bytes)", len(buf))
++	}
++	nameOff := int(le16(buf[8:]))
++	if nameOff < direntSize || nameOff > len(buf) || nameOff%direntSize != 0 {
++		return nil, fmt.Errorf("invalid first directory entry name offset %d in a %d byte block", nameOff, len(buf))
++	}
++	count := nameOff / direntSize
++	entries := make([]Entry, 0, count)
++	for i := 0; i < count; i++ {
++		d := buf[i*direntSize : (i+1)*direntSize]
++		nid := le64(d[0:])
++		off := int(le16(d[8:]))
++		if off < nameOff || off > len(buf) {
++			return nil, fmt.Errorf("invalid name offset %d", off)
++		}
++		end := len(buf)
++		if i+1 < count {
++			end = int(le16(buf[(i+1)*direntSize+8:]))
++			if end < off || end > len(buf) {
++				return nil, fmt.Errorf("invalid name offset %d", end)
++			}
++		}
++		name := buf[off:end]
++		// Some versions of mkfs.erofs pad the last name of a block with
++		// NUL bytes; names themselves cannot contain NUL.
++		if i+1 == count {
++			name = trimTrailingNUL(name)
++		}
++		if len(name) == 0 || len(name) > maxNameLen {
++			return nil, fmt.Errorf("invalid name length %d", len(name))
++		}
++		for _, b := range name {
++			if b == 0 || b == '/' {
++				return nil, fmt.Errorf("invalid character %q in name", b)
++			}
++		}
++		if nid > (1<<48)-1 {
++			return nil, fmt.Errorf("invalid inode number %d", nid)
++		}
++		entries = append(entries, Entry{Name: string(name), NID: nid})
++	}
++	return entries, nil
++}
++
++func trimTrailingNUL(b []byte) []byte {
++	for len(b) > 0 && b[len(b)-1] == 0 {
++		b = b[:len(b)-1]
++	}
++	return b
++}
++
++// cleanPath normalises a path inside the image. The root is "". Paths that
++// try to escape the image root are rejected.
++func cleanPath(p string) (string, error) {
++	for _, comp := range strings.Split(strings.TrimPrefix(p, "/"), "/") {
++		if comp == ".." {
++			return "", fmt.Errorf("invalid path %q: escapes the image root", p)
++		}
++	}
++	p = strings.TrimPrefix(path.Clean("/"+p), "/")
++	if p == "." {
++		p = ""
++	}
++	return p, nil
++}
++
++// Lookup returns the inode at the given path inside the image. The root of
++// the image is "." or "/".
++func (im *File) Lookup(p string) (*Inode, error) {
++	cp, err := cleanPath(p)
++	if err != nil {
++		return nil, err
++	}
++	in, err := im.Root()
++	if err != nil {
++		return nil, err
++	}
++	if cp == "" {
++		return in, nil
++	}
++	for _, comp := range strings.Split(cp, "/") {
++		if !in.IsDir() {
++			return nil, &os.PathError{Op: "stat", Path: p, Err: syscall.ENOTDIR}
++		}
++		entries, err := im.ReadDir(in)
++		if err != nil {
++			return nil, err
++		}
++		found := false
++		for _, e := range entries {
++			if e.Name == comp {
++				in, err = im.Inode(e.NID)
++				if err != nil {
++					return nil, err
++				}
++				found = true
++				break
++			}
++		}
++		if !found {
++			return nil, &os.PathError{Op: "stat", Path: p, Err: ErrNotExist}
++		}
++	}
++	return in, nil
++}
++
++// Readlink returns the target of the symlink inode.
++func (im *File) Readlink(in *Inode) (string, error) {
++	if !in.IsSymlink() {
++		return "", &os.PathError{Op: "readlink", Path: "", Err: syscall.EINVAL}
++	}
++	if in.Size > maxSymlinkSize {
++		return "", fmt.Errorf("corrupt EROFS image: symlink nid %d has an implausible size %d", in.NID, in.Size)
++	}
++	if in.Size == 0 {
++		return "", nil
++	}
++	buf := make([]byte, in.Size)
++	if err := im.readData(in, buf, 0); err != nil {
++		return "", err
++	}
++	return string(buf), nil
++}
++
++// Walk calls walkFn for the inode at root and, recursively, for everything
++// below it. Paths are relative to the image root, which is ".", and are
++// formatted like filepath.Walk paths. If walkFn returns filepath.SkipDir for
++// a directory, that directory's content is skipped.
++func (im *File) Walk(root string, walkFn func(p string, in *Inode, err error) error) error {
++	cp, err := cleanPath(root)
++	if err != nil {
++		return walkFn(path.Base(root), nil, err)
++	}
++	name := "."
++	if cp != "" {
++		name = cp
++	}
++	in, err := im.Lookup(cp)
++	if err != nil {
++		return walkFn(name, nil, err)
++	}
++	return im.walk(name, in, 0, walkFn)
++}
++
++func (im *File) walk(p string, in *Inode, depth int, walkFn func(string, *Inode, error) error) error {
++	if depth > maxDepth {
++		return walkFn(p, nil, fmt.Errorf("directory tree too deep at %q", p))
++	}
++	if err := walkFn(p, in, nil); err != nil {
++		if err == filepath.SkipDir && in.IsDir() {
++			return nil
++		}
++		return err
++	}
++	if !in.IsDir() {
++		return nil
++	}
++	entries, err := im.ReadDir(in)
++	if err != nil {
++		return walkFn(p, nil, err)
++	}
++	for _, e := range entries {
++		child, err := im.Inode(e.NID)
++		if err != nil {
++			return walkFn(path.Join(p, e.Name), nil, err)
++		}
++		if err := im.walk(path.Join(p, e.Name), child, depth+1, walkFn); err != nil {
++			return err
++		}
++	}
++	return nil
++}
+diff --git a/snap/erofs/internal/erofsmeta/erofsmeta_test.go b/snap/erofs/internal/erofsmeta/erofsmeta_test.go
+new file mode 100644
+index 0000000000..ebd3be8d88
+--- /dev/null
++++ b/snap/erofs/internal/erofsmeta/erofsmeta_test.go
+@@ -0,0 +1,584 @@
++// -*- Mode: Go; indent-tabs-mode: t -*-
++
++/*
++ * Copyright (C) 2026 Canonical Ltd
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 3 as
++ * published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ *
++ */
++
++package erofsmeta
++
++import (
++	"bytes"
++	"encoding/binary"
++	"fmt"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"sort"
++	"syscall"
++	"testing"
++	"time"
++
++	. "gopkg.in/check.v1"
++)
++
++func Test(t *testing.T) { TestingT(t) }
++
++type erofsmetaTestSuite struct{}
++
++var _ = Suite(&erofsmetaTestSuite{})
++
++var magicBytes = []byte{0xe2, 0xe1, 0xf5, 0xe0}
++
++func (s *erofsmetaTestSuite) SetUpTest(c *C) {
++	for _, tool := range []string{"mkfs.erofs"} {
++		if _, err := exec.LookPath(tool); err != nil {
++			c.Skip(fmt.Sprintf("%s not available", tool))
++		}
++	}
++}
++
++// makeTree creates a directory with the content types an EROFS image can
++// contain.
++func makeTree(c *C) string {
++	dir := c.MkDir()
++	c.Assert(os.MkdirAll(filepath.Join(dir, "nested", "deep"), 0755), IsNil)
++	c.Assert(os.WriteFile(filepath.Join(dir, "file"), []byte("hello\n"), 0644), IsNil)
++	c.Assert(os.WriteFile(filepath.Join(dir, "empty"), nil, 0600), IsNil)
++	c.Assert(os.WriteFile(filepath.Join(dir, "nested", "deep", "x"), []byte("x\n"), 0755), IsNil)
++	c.Assert(os.Symlink("../file", filepath.Join(dir, "nested", "link")), IsNil)
++	c.Assert(os.Symlink("/etc/passwd", filepath.Join(dir, "absolute-link")), IsNil)
++	c.Assert(os.Link(filepath.Join(dir, "file"), filepath.Join(dir, "hardlink")), IsNil)
++	c.Assert(os.Chmod(filepath.Join(dir, "file"), 0644|os.ModeSetuid), IsNil)
++
++	// a directory with more entries than fit in one block
++	big := filepath.Join(dir, "many")
++	c.Assert(os.Mkdir(big, 0755), IsNil)
++	for i := 0; i < 400; i++ {
++		name := fmt.Sprintf("entry-with-a-longish-name-%03d", i)
++		c.Assert(os.WriteFile(filepath.Join(big, name), nil, 0644), IsNil)
++	}
++
++	// inline xattrs change where inline directory data starts
++	if _, err := exec.LookPath("setfattr"); err == nil {
++		c.Assert(os.Mkdir(filepath.Join(dir, "xattr-dir"), 0700), IsNil)
++		c.Assert(os.WriteFile(filepath.Join(dir, "xattr-dir", "inner"), []byte("i\n"), 0644), IsNil)
++		cmd := exec.Command("setfattr", "-n", "user.test", "-v", "some-value", filepath.Join(dir, "xattr-dir"))
++		out, err := cmd.CombinedOutput()
++		c.Assert(err, IsNil, Commentf("%s", out))
++	}
++	return dir
++}
++
++func makeImage(c *C, tree string, mkfsArgs ...string) string {
++	img := filepath.Join(c.MkDir(), "image.erofs")
++	args := append([]string{"-T1700000000"}, mkfsArgs...)
++	args = append(args, img, tree)
++	out, err := exec.Command("mkfs.erofs", args...).CombinedOutput()
++	c.Assert(err, IsNil, Commentf("%s", out))
++	return img
++}
++
++func (s *erofsmetaTestSuite) TestWalkMatchesSourceTree(c *C) {
++	if _, err := exec.LookPath("setfattr"); err == nil {
++		c.Skip("xattr test tree, covered by TestInlineXattrs")
++	}
++	tree := makeTree(c)
++	img := makeImage(c, tree)
++
++	im, err := Open(img)
++	c.Assert(err, IsNil)
++	defer im.Close()
++
++	c.Assert(im.BlockSize(), Equals, int64(4096))
++	c.Check(im.BuildTime().Equal(time.Unix(1700000000, 0)), Equals, true)
++
++	seen := make(map[string]bool)
++	err = im.Walk(".", func(p string, in *Inode, err error) error {
++		c.Assert(err, IsNil, Commentf(p))
++		st, err := os.Lstat(filepath.Join(tree, p))
++		c.Assert(err, IsNil, Commentf(p))
++		c.Check(in.FileMode(), Equals, st.Mode(), Commentf(p))
++		c.Check(in.Size, Equals, st.Size(), Commentf(p))
++		c.Check(in.ModTime.Unix(), Equals, st.ModTime().Unix(), Commentf(p))
++		stat := st.Sys().(*syscall.Stat_t)
++		c.Check(in.UID, Equals, stat.Uid, Commentf(p))
++		c.Check(in.GID, Equals, stat.Gid, Commentf(p))
++		if st.Mode()&os.ModeSymlink != 0 {
++			target, err := im.Readlink(in)
++			c.Assert(err, IsNil, Commentf(p))
++			expected, err := os.Readlink(filepath.Join(tree, p))
++			c.Assert(err, IsNil, Commentf(p))
++			c.Check(target, Equals, expected, Commentf(p))
++		} else {
++			c.Check(in.Nlink, Equals, stat.Nlink, Commentf(p))
++		}
++		seen[p] = true
++		return nil
++	})
++	c.Assert(err, IsNil)
++
++	// every source path was visited
++	c.Assert(filepath.Walk(tree, func(p string, fi os.FileInfo, err error) error {
++		c.Assert(err, IsNil)
++		rel, err := filepath.Rel(tree, p)
++		c.Assert(err, IsNil)
++		c.Check(seen[rel], Equals, true, Commentf("%s", rel))
++		return nil
++	}), IsNil)
++}
++
++func (s *erofsmetaTestSuite) TestInlineXattrs(c *C) {
++	if _, err := exec.LookPath("setfattr"); err != nil {
++		c.Skip("setfattr not available")
++	}
++	tree := makeTree(c)
++	// encode_xattrs is required for user.* xattrs to be stored
++	img := makeImage(c, tree, "-x1")
++
++	im, err := Open(img)
++	c.Assert(err, IsNil)
++	defer im.Close()
++
++	in, err := im.Lookup("xattr-dir")
++	c.Assert(err, IsNil)
++	c.Check(in.IsDir(), Equals, true)
++	c.Assert(in.Size > 0, Equals, true)
++
++	entries, err := im.ReadDir(in)
++	c.Assert(err, IsNil)
++	c.Check(entries, HasLen, 1)
++	c.Check(entries[0].Name, Equals, "inner")
++
++	child, err := im.Lookup("xattr-dir/inner")
++	c.Assert(err, IsNil)
++	c.Check(child.Size, Equals, int64(2))
++}
++
++func (s *erofsmetaTestSuite) TestDirectorySpansBlocks(c *C) {
++	tree := makeTree(c)
++	img := makeImage(c, tree)
++
++	im, err := Open(img)
++	c.Assert(err, IsNil)
++	defer im.Close()
++
++	in, err := im.Lookup("many")
++	c.Assert(err, IsNil)
++	c.Check(in.Size > im.BlockSize(), Equals, true)
++
++	entries, err := im.ReadDir(in)
++	c.Assert(err, IsNil)
++	c.Assert(entries, HasLen, 400)
++	names := make([]string, 0, len(entries))
++	for _, e := range entries {
++		names = append(names, e.Name)
++	}
++	sort.Strings(names)
++	for i, name := range names {
++		c.Check(name, Equals, fmt.Sprintf("entry-with-a-longish-name-%03d", i))
++	}
++}
++
++func (s *erofsmetaTestSuite) TestLookupErrors(c *C) {
++	tree := makeTree(c)
++	img := makeImage(c, tree)
++
++	im, err := Open(img)
++	c.Assert(err, IsNil)
++	defer im.Close()
++
++	for _, p := range []string{".", "/", ""} {
++		in, err := im.Lookup(p)
++		c.Assert(err, IsNil, Commentf("%q", p))
++		c.Check(in.IsDir(), Equals, true, Commentf("%q", p))
++	}
++
++	_, err = im.Lookup("missing")
++	c.Check(errorsIsNotExist(err), Equals, true)
++
++	_, err = im.Lookup("file/below-a-file")
++	c.Check(err, ErrorMatches, ".*not a directory.*")
++
++	_, err = im.Lookup("../escape")
++	c.Check(err, ErrorMatches, ".*invalid path.*")
++
++	_, err = im.Lookup("nested/nope/deeper")
++	c.Check(errorsIsNotExist(err), Equals, true)
++}
++
++func errorsIsNotExist(err error) bool {
++	return err != nil && errorsIs(err, ErrNotExist)
++}
++
++func errorsIs(err, target error) bool {
++	for err != nil {
++		if err == target {
++			return true
++		}
++		if pe, ok := err.(*os.PathError); ok {
++			err = pe.Err
++			continue
++		}
++		break
++	}
++	return false
++}
++
++func (s *erofsmetaTestSuite) TestReadlinkAndReadDirErrors(c *C) {
++	tree := makeTree(c)
++	img := makeImage(c, tree)
++
++	im, err := Open(img)
++	c.Assert(err, IsNil)
++	defer im.Close()
++
++	file, err := im.Lookup("file")
++	c.Assert(err, IsNil)
++
++	_, err = im.Readlink(file)
++	c.Check(err, ErrorMatches, "readlink.*invalid argument")
++
++	_, err = im.ReadDir(file)
++	c.Check(err, ErrorMatches, "readdir.*not a directory")
++
++	link, err := im.Lookup("nested/link")
++	c.Assert(err, IsNil)
++	target, err := im.Readlink(link)
++	c.Assert(err, IsNil)
++	c.Check(target, Equals, "../file")
++
++	// a symlink has no inline xattrs and its target is inline data
++	dir, err := im.Lookup("nested")
++	c.Assert(err, IsNil)
++	c.Check(dir.IsDir(), Equals, true)
++}
++
++func (s *erofsmetaTestSuite) TestOpenErrors(c *C) {
++	dir := c.MkDir()
++
++	// a directory is not an image
++	_, err := Open(dir)
++	c.Check(err, ErrorMatches, ".*is not a regular file")
++
++	// empty file
++	empty := filepath.Join(dir, "empty")
++	c.Assert(os.WriteFile(empty, nil, 0644), IsNil)
++	_, err = Open(empty)
++	c.Check(err, ErrorMatches, ".*too small.*")
++
++	// bad magic
++	bad := filepath.Join(dir, "bad")
++	c.Assert(os.WriteFile(bad, make([]byte, 4096), 0644), IsNil)
++	_, err = Open(bad)
++	c.Check(err, ErrorMatches, ".*bad magic.*")
++
++	// valid magic but unsupported block size
++	tree := makeTree(c)
++	img := makeImage(c, tree)
++	data, err := os.ReadFile(img)
++	c.Assert(err, IsNil)
++	data[MagicOffset+12] = 3
++	c.Assert(os.WriteFile(bad, data, 0644), IsNil)
++	_, err = Open(bad)
++	c.Check(err, ErrorMatches, ".*unsupported EROFS block size.*")
++}
++
++// patchImage copies img to a new file, applies patch to a copy of its bytes
++// and returns the path of the patched image.
++func patchImage(c *C, img string, patch func([]byte)) string {
++	data, err := os.ReadFile(img)
++	c.Assert(err, IsNil)
++	patch(data)
++	out := filepath.Join(c.MkDir(), "patched.erofs")
++	c.Assert(os.WriteFile(out, data, 0644), IsNil)
++	return out
++}
++
++func (s *erofsmetaTestSuite) TestUnsupportedFeatures(c *C) {
++	tree := makeTree(c)
++	img := makeImage(c, tree)
++
++	for _, tc := range []struct {
++		flag   uint32
++		errLen string
++	}{
++		{incompat48Bit, "48-bit block addresses"},
++		{incompatMetabox, "metabox"},
++		{0x00020000, "unknown features 0x00020000"},
++	} {
++		patched := patchImage(c, img, func(b []byte) {
++			binary.LittleEndian.PutUint32(b[MagicOffset+80:], tc.flag)
++		})
++		_, err := Open(patched)
++		c.Check(err, ErrorMatches, ".*unsupported EROFS features.*"+tc.errLen+".*", Commentf("flag %#x", tc.flag))
++	}
++
++	// a device table with extra devices is refused
++	patched := patchImage(c, img, func(b []byte) {
++		binary.LittleEndian.PutUint32(b[MagicOffset+80:], incompatDeviceTable)
++		binary.LittleEndian.PutUint16(b[MagicOffset+86:], 2)
++	})
++	_, err := Open(patched)
++	c.Check(err, ErrorMatches, ".*multi-device images.*")
++
++	// but COMPR_HEAD2 without extra devices is fine
++	patched = patchImage(c, img, func(b []byte) {
++		binary.LittleEndian.PutUint32(b[MagicOffset+80:], incompatDeviceTable)
++	})
++	im, err := Open(patched)
++	c.Assert(err, IsNil)
++	im.Close()
++}
++
++func (s *erofsmetaTestSuite) TestCorruptOffsets(c *C) {
++	tree := makeTree(c)
++	img := makeImage(c, tree)
++
++	// metadata area outside the image
++	patched := patchImage(c, img, func(b []byte) {
++		binary.LittleEndian.PutUint32(b[MagicOffset+40:], 1<<20)
++	})
++	_, err := Open(patched)
++	c.Check(err, ErrorMatches, ".*metadata area.*outside the image.*")
++
++	// root inode outside the image
++	patched = patchImage(c, img, func(b []byte) {
++		binary.LittleEndian.PutUint16(b[MagicOffset+14:], 0xffff)
++	})
++	im, err := Open(patched)
++	c.Assert(err, IsNil)
++	defer im.Close()
++	_, err = im.Root()
++	c.Check(err, ErrorMatches, ".*corrupt EROFS image.*")
++
++	// a directory inode with an absurd size must not cause a huge read or
++	// allocation
++	data, err := os.ReadFile(img)
++	c.Assert(err, IsNil)
++	im2, err := Open(img)
++	c.Assert(err, IsNil)
++	root, err := im2.Root()
++	c.Assert(err, IsNil)
++	rootOff := int64(binary.LittleEndian.Uint32(data[MagicOffset+40:]))<<12 + int64(root.NID)*32
++	im2.Close()
++	patched = patchImage(c, img, func(b []byte) {
++		// compact inode i_size at offset 8
++		binary.LittleEndian.PutUint32(b[rootOff+8:], 0xffffffff)
++	})
++	im3, err := Open(patched)
++	c.Assert(err, IsNil)
++	defer im3.Close()
++	root3, err := im3.Root()
++	c.Assert(err, IsNil)
++	_, err = im3.ReadDir(root3)
++	c.Check(err, ErrorMatches, ".*outside the image.*")
++}
++
++func (s *erofsmetaTestSuite) TestCorruptNames(c *C) {
++	tree := makeTree(c)
++	img := makeImage(c, tree)
++
++	data, err := os.ReadFile(img)
++	c.Assert(err, IsNil)
++	im, err := Open(img)
++	c.Assert(err, IsNil)
++	root, err := im.Root()
++	c.Assert(err, IsNil)
++	c.Assert(root.DataLayout(), Equals, LayoutInline)
++	_ = im
++
++	metaStart := int64(binary.LittleEndian.Uint32(data[MagicOffset+40:])) << 12
++	// The root directory of this image is small enough to be inline, which
++	// makes the location of its first dirent block depend on the inode and
++	// xattr sizes; walk to a non-inline ("many") directory instead and
++	// corrupt its first name offset.
++	var dirBlockOff int64
++	im2, err := Open(img)
++	c.Assert(err, IsNil)
++	defer im2.Close()
++	many, err := im2.Lookup("many")
++	c.Assert(err, IsNil)
++	c.Assert(many.DataLayout(), Equals, LayoutInline)
++	c.Assert(many.Size > im2.BlockSize(), Equals, true)
++	// first plain block
++	dirBlockOff = int64(binary.LittleEndian.Uint32(manyData(c, img))) << 12
++	_ = metaStart
++
++	patched := patchImage(c, img, func(b []byte) {
++		// first dirent's nameoff must be at least 12 and aligned
++		binary.LittleEndian.PutUint16(b[dirBlockOff+8:], 2)
++	})
++	im3, err := Open(patched)
++	c.Assert(err, IsNil)
++	defer im3.Close()
++	many3, err := im3.Lookup("many")
++	c.Assert(err, IsNil)
++	_, err = im3.ReadDir(many3)
++	c.Check(err, ErrorMatches, ".*corrupt EROFS image.*invalid first directory entry name offset.*")
++}
++
++// manyData returns the raw inode bytes of the "many" directory of the image at
++// img, used to find its data block address.
++func manyData(c *C, img string) []byte {
++	im, err := Open(img)
++	c.Assert(err, IsNil)
++	defer im.Close()
++	many, err := im.Lookup("many")
++	c.Assert(err, IsNil)
++	data, err := os.ReadFile(img)
++	c.Assert(err, IsNil)
++	off := int64(binary.LittleEndian.Uint32(data[MagicOffset+40:]))<<12 + int64(many.NID)*32
++	raw := make([]byte, 32)
++	copy(raw, data[off:off+32])
++	return raw[16:20] // i_u.startblk for a compact inode
++}
++
++func (s *erofsmetaTestSuite) TestWalkSkipDir(c *C) {
++	tree := makeTree(c)
++	img := makeImage(c, tree)
++
++	im, err := Open(img)
++	c.Assert(err, IsNil)
++	defer im.Close()
++
++	var seen []string
++	err = im.Walk(".", func(p string, in *Inode, err error) error {
++		c.Assert(err, IsNil)
++		seen = append(seen, p)
++		if p == "nested" {
++			return filepath.SkipDir
++		}
++		return nil
++	})
++	c.Assert(err, IsNil)
++	for _, p := range seen {
++		c.Check(p == "nested" || !filepath.HasPrefix(p, "nested/"), Equals, true, Commentf(p))
++	}
++	c.Check(seen, Not(HasLen), 0)
++}
++
++func (s *erofsmetaTestSuite) TestWalkRelativeMissing(c *C) {
++	tree := makeTree(c)
++	img := makeImage(c, tree)
++
++	im, err := Open(img)
++	c.Assert(err, IsNil)
++	defer im.Close()
++
++	var gotErr error
++	err = im.Walk("does-not-exist", func(p string, in *Inode, err error) error {
++		gotErr = err
++		return nil
++	})
++	c.Assert(err, IsNil)
++	c.Check(gotErr, NotNil)
++	c.Check(errorsIsNotExist(gotErr), Equals, true)
++}
++
++func (s *erofsmetaTestSuite) TestWalkRelative(c *C) {
++	tree := makeTree(c)
++	img := makeImage(c, tree)
++
++	im, err := Open(img)
++	c.Assert(err, IsNil)
++	defer im.Close()
++
++	var seen []string
++	err = im.Walk("nested", func(p string, in *Inode, err error) error {
++		c.Assert(err, IsNil)
++		seen = append(seen, p)
++		return nil
++	})
++	c.Assert(err, IsNil)
++	sort.Strings(seen)
++	c.Check(seen, DeepEquals, []string{"nested", "nested/deep", "nested/deep/x", "nested/link"})
++}
++
++// FuzzParseDirBlock checks that directory blocks from a corrupted image cannot
++// make the parser panic.
++func FuzzParseDirBlock(f *testing.F) {
++	f.Add([]byte{})
++	f.Add(make([]byte, 12))
++	f.Add(append(make([]byte, 12), []byte("name")...))
++	valid := make([]byte, 4096)
++	binary.LittleEndian.PutUint64(valid[0:], 42)
++	binary.LittleEndian.PutUint16(valid[8:], 12)
++	copy(valid[12:], "hello")
++	f.Add(valid)
++
++	f.Fuzz(func(t *testing.T, data []byte) {
++		entries, err := parseDirBlock(data)
++		if err != nil {
++			return
++		}
++		for _, e := range entries {
++			if e.Name == "" || len(e.Name) > maxNameLen {
++				t.Fatalf("invalid name %q", e.Name)
++			}
++		}
++	})
++}
++
++// FuzzInodeAndWalk checks that a corrupted metadata area cannot make the
++// reader panic, read out of bounds or allocate unbounded memory.
++func FuzzInodeAndWalk(f *testing.F) {
++	f.Add([]byte{})
++	f.Add(bytes.Repeat([]byte{0xff}, 64))
++	// a compact inode with a small inline directory
++	seed := make([]byte, 4096)
++	binary.LittleEndian.PutUint16(seed[0:], 0x4) // inline layout, compact
++	binary.LittleEndian.PutUint16(seed[4:], 0x41ed)
++	binary.LittleEndian.PutUint32(seed[8:], 24)
++	binary.LittleEndian.PutUint32(seed[24:], 0)
++	binary.LittleEndian.PutUint16(seed[32:], 12)
++	binary.LittleEndian.PutUint64(seed[32:], 0)
++	binary.LittleEndian.PutUint16(seed[32+8:], 12)
++	copy(seed[44:], "name")
++	binary.LittleEndian.PutUint64(seed[56:], 0)
++	f.Add(seed)
++
++	f.Fuzz(func(t *testing.T, data []byte) {
++		// Build a tiny image: 1024 bytes of boot area + superblock at
++		// 1024 + 4096 bytes of (fuzzed) metadata.
++		img := make([]byte, MagicOffset+superBlockSize+4096)
++		copy(img[MagicOffset:], magicBytes)
++		img[MagicOffset+12] = 12 // blkszbits: 4096
++		binary.LittleEndian.PutUint32(img[MagicOffset+40:], 1)
++		copy(img[MagicOffset+superBlockSize:], data)
++
++		path := filepath.Join(t.TempDir(), "fuzz.erofs")
++		if err := os.WriteFile(path, img, 0644); err != nil {
++			t.Fatal(err)
++		}
++		im, err := Open(path)
++		if err != nil {
++			return
++		}
++		defer im.Close()
++		_ = im.Walk(".", func(p string, in *Inode, err error) error {
++			return nil
++		})
++		_ = im.Walk(".", func(p string, in *Inode, err error) error {
++			if in != nil && in.IsSymlink() {
++				im.Readlink(in)
++			}
++			if in != nil && in.IsDir() {
++				im.ReadDir(in)
++			}
++			return nil
++		})
++	})
++}

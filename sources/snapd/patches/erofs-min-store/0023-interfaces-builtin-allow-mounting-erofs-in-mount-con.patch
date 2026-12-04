@@ -1,0 +1,64 @@
+From fcd42ce760608629f1d84a802d1f28322a72e9ed Mon Sep 17 00:00:00 2001
+From: Chris Bainbridge <chris.bainbridge@canonical.com>
+Date: Sun, 29 Nov 2026 17:42:37 +0000
+Subject: [PATCH 23/25] interfaces/builtin: allow mounting erofs in
+ mount-control
+
+EROFS is the other container format for snaps and behaves like
+squashfs: it is read-only and has no configurable mount options. Add
+it to the filesystems that mount-control allows when a plug does not
+name a type explicitly, next to squashfs.
+
+This only changes the generated AppArmor rule to include the format in
+the allowed fstype list; the default set of filesystems a snap may
+mount grows by exactly that one read-only format.
+
+(cherry picked from commit 3ead84a52ece37781bd28fc4f93d3ca4e099367f)
+(cherry picked from commit 38d56ab4fe8a57544bc7996cb38b19e4368d71d9)
+---
+ interfaces/builtin/mount_control.go      | 2 ++
+ interfaces/builtin/mount_control_test.go | 4 ++--
+ 2 files changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/interfaces/builtin/mount_control.go b/interfaces/builtin/mount_control.go
+index 789c960ffc..e8e180a5a5 100644
+--- a/interfaces/builtin/mount_control.go
++++ b/interfaces/builtin/mount_control.go
+@@ -114,6 +114,7 @@ var allowedFilesystemSpecificMountOptions = map[string][]string{
+ 	"cifs":       {"username=", "user=", "password=", "pass=", "credentials=", "cred=", "uid=", "forceuid", "cruid=", "gid=", "forcegid", "idsfromsid", "port=", "netbiosname=", "servern=", "file_mode=", "dir_mode=", "ip=", "addr=", "domain=", "dom=", "workgroup=", "domainauto", "guest", "iocharset", "setuids", "nosetuids", "perm", "noperm", "denperm", "cache=", "handlecache", "nohandlecache", "handletimeout", "rwpidforward", "mapchars", "nomapchars", "mapposix", "intr", "nointr", "hard", "soft", "noacl", "cifsacl", "backupuid=", "backupgid=", "nocase", "ignorecase", "sec=", "seal", "rdma", "resilienthandles", "noresilienthandles", "persistenthandles", "nopersistenthandles", "snapshot=", "nobrl", "forcemandatorylock", "locallease", "nolease", "sfu", "mfsymlinks", "echo_interval=", "serverino", "noserverino", "posix", "unix", "linux", "noposix", "nounix", "nolinux", "nouser_xattr", "nodfs", "noautotune", "nosharesock", "noblocksend", "rsize=", "wsize=", "bsize=", "max_credits=", "fsc", "multiuser", "actimeo=", "noposixpaths", "posixpaths", "vers="},
+ 	"debugfs":    {"uid=", "gid=", "mode="},                             // debugfs not allowed by mount-control but listed for completeness
+ 	"devpts":     {"uid=", "gid=", "mode=", "newinstance", "ptmxmode="}, // devpts not allowed by mount-control but listed for completeness
++	"erofs":      {},                                                    // EROFS has no configurable mount options
+ 	"ext2":       {"acl", "noacl", "bsddf", "minixdf", "check=", "nocheck", "debug", "errors=", "grpid", "bsdgroups", "nogrpid", "sysvgroups", "grpquota", "noquota", "quota", "usrquota", "nouid32", "oldalloc", "orlov", "resgid=", "resuid=", "sb=", "user_xattr", "nouser_xattr"},
+ 	"ext3":       {"acl", "noacl", "bsddf", "minixdf", "check=", "nocheck", "debug", "errors=", "grpid", "bsdgroups", "nogrpid", "sysvgroups", "grpquota", "noquota", "quota", "usrquota", "nouid32", "oldalloc", "orlov", "resgid=", "resuid=", "sb=", "user_xattr", "nouser_xattr", "journal_dev=", "journal_path=", "norecovery", "noload", "data=", "data_err=", "barrier=", "commit=", "user_xattr", "jqfmt=", "usrjquota=", "grpjquota="},
+ 	"ext4":       {"journal_dev=", "journal_path=", "norecovery", "noload", "data=", "commit=", "orlov", "oldalloc", "user_xattr", "nouser_xattr", "acl", "noacl", "bsddf", "minixdf", "debug", "errors=", "data_err=", "grpid", "bsdgroups", "nogrpid", "sysvgroups", "resgid=", "resuid=", "sb=", "quota", "noquota", "nouid32", "grpquota", "usrquota", "usrjquota=", "grpjquota=", "jqfmt=", "journal_checksum", "nojournal_checksum", "journal_async_commit", "barrier=", "inode_readahead_blks=", "stripe=", "delalloc", "nodelalloc", "max_batch_time=", "min_batch_time=", "journal_ioprio=", "abort", "auto_da_alloc", "noauto_da_alloc", "noinit_itable", "init_itable=", "discard", "nodiscard", "block_validity", "noblock_validity", "dioread_lock", "dioread_nolock", "max_dir_size_kb=", "i_version", "nombcache", "prjquota"},
+@@ -175,6 +176,7 @@ var defaultFSTypes = []string{
+ 	"aufs",
+ 	"autofs",
+ 	"btrfs",
++	"erofs",
+ 	"ext2",
+ 	"ext3",
+ 	"ext4",
+diff --git a/interfaces/builtin/mount_control_test.go b/interfaces/builtin/mount_control_test.go
+index d2447810af..0b63f752f9 100644
+--- a/interfaces/builtin/mount_control_test.go
++++ b/interfaces/builtin/mount_control_test.go
+@@ -383,7 +383,7 @@ func (s *MountControlInterfaceSuite) TestAppArmorSpec(c *C) {
+ 	c.Assert(spec.SnippetForTag("snap.consumer.app"), testutil.Contains, expectedMountLine2)
+ 
+ 	expectedMountLine3 := `mount fstype=(` +
+-		`aufs,autofs,btrfs,ext2,ext3,ext4,hfs,iso9660,jfs,msdos,ntfs,ramfs,` +
++		`aufs,autofs,btrfs,erofs,ext2,ext3,ext4,hfs,iso9660,jfs,msdos,ntfs,ramfs,` +
+ 		`reiserfs,squashfs,tmpfs,ubifs,udf,ufs,vfat,xfs,zfs` +
+ 		`) options=(ro) "/dev/sda{0,1}" -> "/var/snap/consumer/common/**{,/}",`
+ 	c.Assert(spec.SnippetForTag("snap.consumer.app"), testutil.Contains, expectedMountLine3)
+@@ -397,7 +397,7 @@ func (s *MountControlInterfaceSuite) TestAppArmorSpec(c *C) {
+ 	c.Assert(spec.SnippetForTag("snap.consumer.app"), testutil.Contains, expectedUmountLine4)
+ 
+ 	expectedMountLine5 := `mount fstype=(` +
+-		`aufs,autofs,btrfs,ext2,ext3,ext4,hfs,iso9660,jfs,msdos,ntfs,ramfs,` +
++		`aufs,autofs,btrfs,erofs,ext2,ext3,ext4,hfs,iso9660,jfs,msdos,ntfs,ramfs,` +
+ 		`reiserfs,squashfs,tmpfs,ubifs,udf,ufs,vfat,xfs,zfs` +
+ 		`) options=(rw) "/dev/sd[abc]" -> "/media/someuser/**{,/}",`
+ 	c.Assert(spec.SnippetForTag("snap.consumer.app"), testutil.Contains, expectedMountLine5)

@@ -1,0 +1,522 @@
+From 695eb132284100fb24cdb11c4d3f8b811b1dd6b8 Mon Sep 17 00:00:00 2001
+From: Chris Bainbridge <chris.bainbridge@canonical.com>
+Date: Sun, 29 Nov 2026 16:29:06 +0000
+Subject: [PATCH 15/25] cmd/snapd-generator: find the snap file of EROFS mounts
+
+The generator assumed that the kernel snap is a squashfs image mounted
+through a loop device and read the snap path from the loop backing file.
+EROFS images can be mounted directly from the snap file when the kernel
+supports file-backed EROFS, in which case there is no loop device and the
+mount source is the snap file itself.
+
+Move the mount source and snap file name parsing into a helper that
+accepts squashfs and erofs mounts, both loop-backed and file-backed, and
+add unit tests for it.
+
+(cherry picked from commit 53ef7afc20c2f278d3aa6bada2890b5e562d4d9c)
+(cherry picked from commit b2c0bf322995d8ee88e2d350475f4ddc3139a158)
+---
+ cmd/Makefile.am                            |  14 +-
+ cmd/snapd-generator/generator-utils-test.c | 168 +++++++++++++++++++++
+ cmd/snapd-generator/generator-utils.c      | 108 +++++++++++++
+ cmd/snapd-generator/generator-utils.h      |  72 +++++++++
+ cmd/snapd-generator/main.c                 |  71 ++++-----
+ 5 files changed, 394 insertions(+), 39 deletions(-)
+ create mode 100644 cmd/snapd-generator/generator-utils-test.c
+ create mode 100644 cmd/snapd-generator/generator-utils.c
+ create mode 100644 cmd/snapd-generator/generator-utils.h
+
+diff --git a/cmd/Makefile.am b/cmd/Makefile.am
+index 0e64dccdd5..1220a4041e 100644
+--- a/cmd/Makefile.am
++++ b/cmd/Makefile.am
+@@ -565,10 +565,22 @@ if BUILD_HOST_BINARIES
+ systemdsystemgenerator_PROGRAMS = snapd-generator/snapd-generator
+ endif
+ 
+-snapd_generator_snapd_generator_SOURCES = snapd-generator/main.c
++snapd_generator_snapd_generator_SOURCES = \
++	snapd-generator/generator-utils.c \
++	snapd-generator/generator-utils.h \
++	snapd-generator/main.c
+ snapd_generator_snapd_generator_LDADD = libsnap-confine-private.a
+ snapd_generator_snapd_generator_LDFLAGS = $(SANITIZE_LDFLAGS)
+ 
++if WITH_UNIT_TESTS
++noinst_PROGRAMS += snapd-generator/unit-tests
++snapd_generator_unit_tests_SOURCES = \
++	snapd-generator/generator-utils-test.c
++snapd_generator_unit_tests_CFLAGS = $(AM_CFLAGS) $(GLIB_CFLAGS)
++snapd_generator_unit_tests_LDADD = $(GLIB_LIBS) libsnap-confine-private.a libsnap-confine-private-test-support.a
++snapd_generator_unit_tests_LDFLAGS = $(SANITIZE_LDFLAGS)
++endif  # WITH_UNIT_TESTS
++
+ ##
+ ## snapd-env-generator
+ ##
+diff --git a/cmd/snapd-generator/generator-utils-test.c b/cmd/snapd-generator/generator-utils-test.c
+new file mode 100644
+index 0000000000..8601be8d32
+--- /dev/null
++++ b/cmd/snapd-generator/generator-utils-test.c
+@@ -0,0 +1,168 @@
++/*
++ * Copyright (C) 2026 Canonical Ltd
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 3 as
++ * published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ *
++ */
++
++#include "generator-utils.h"
++#include "generator-utils.c"
++
++#include <glib.h>
++#include <string.h>
++
++static void test_sg_snap_mount_source__squashfs_loop(void) {
++    sg_snap_source source;
++    char path[PATH_MAX + 1] = {0};
++    int res = sg_snap_mount_source("squashfs", 7, 13, "/dev/loop13", &source, path, sizeof path);
++    g_assert_cmpint(res, ==, 0);
++    g_assert_cmpint(source, ==, SG_SNAP_SOURCE_LOOP);
++    g_assert_cmpstr(path, ==, "/sys/dev/block/7:13/loop/backing_file");
++}
++
++static void test_sg_snap_mount_source__erofs_loop(void) {
++    sg_snap_source source;
++    char path[PATH_MAX + 1] = {0};
++    int res = sg_snap_mount_source("erofs", 7, 14, "/dev/loop14", &source, path, sizeof path);
++    g_assert_cmpint(res, ==, 0);
++    g_assert_cmpint(source, ==, SG_SNAP_SOURCE_LOOP);
++    g_assert_cmpstr(path, ==, "/sys/dev/block/7:14/loop/backing_file");
++}
++
++static void test_sg_snap_mount_source__erofs_file(void) {
++    sg_snap_source source;
++    char path[PATH_MAX + 1] = {0};
++    int res = sg_snap_mount_source("erofs", 0, 47, "/var/lib/snapd/snaps/pc-kernel_1.snap", &source,
++                                   path, sizeof path);
++    g_assert_cmpint(res, ==, 0);
++    g_assert_cmpint(source, ==, SG_SNAP_SOURCE_FILE);
++    g_assert_cmpstr(path, ==, "/var/lib/snapd/snaps/pc-kernel_1.snap");
++}
++
++static void test_sg_snap_mount_source__erofs_file_newline(void) {
++    sg_snap_source source;
++    char path[PATH_MAX + 1] = {0};
++    int res = sg_snap_mount_source("erofs", 0, 47, "/run/mnt/ubuntu-seed/snaps/pc-kernel_1.snap\n",
++                                   &source, path, sizeof path);
++    g_assert_cmpint(res, ==, 0);
++    g_assert_cmpint(source, ==, SG_SNAP_SOURCE_FILE);
++    g_assert_cmpstr(path, ==, "/run/mnt/ubuntu-seed/snaps/pc-kernel_1.snap");
++}
++
++static void test_sg_snap_mount_source__invalid(void) {
++    const struct {
++        const char *fs_type;
++        unsigned int dev_major;
++        unsigned int dev_minor;
++        const char *mount_source;
++    } tests[] = {
++        {"ext4", 8, 1, "/dev/sda1"},
++        {"tmpfs", 0, 47, "tmpfs"},
++        // squashfs cannot be mounted from a regular file
++        {"squashfs", 8, 1, "/dev/sda1"},
++        {"squashfs", 0, 47, "/var/lib/snapd/snaps/core22_1.snap"},
++        // EROFS file-backed mounts need an absolute path as source
++        {"erofs", 0, 47, "none"},
++        {"erofs", 0, 47, "relative/pc-kernel_1.snap"},
++    };
++    for (size_t i = 0; i < sizeof tests / sizeof tests[0]; ++i) {
++        sg_snap_source source;
++        char path[PATH_MAX + 1] = {0};
++        int res = sg_snap_mount_source(tests[i].fs_type, tests[i].dev_major, tests[i].dev_minor,
++                                       tests[i].mount_source, &source, path, sizeof path);
++        g_assert_cmpint(res, ==, -1);
++    }
++}
++
++static void test_sg_snap_mount_source__path_too_small(void) {
++    sg_snap_source source;
++    char path[PATH_MAX + 1] = {0};
++    // the size is not known to the compiler, which would otherwise warn about
++    // the truncation that this test is checking for
++    volatile size_t path_size = 16;
++    int res = sg_snap_mount_source("squashfs", 7, 13, "/dev/loop13", &source, path, (size_t)path_size);
++    g_assert_cmpint(res, ==, -1);
++}
++
++static void test_sg_snap_name_rev_from_path(void) {
++    const struct {
++        const char *path;
++        const char *name;
++        const char *rev;
++    } tests[] = {
++        {"/run/mnt/ubuntu-seed/snaps/pc-kernel_1.snap", "pc-kernel", "1"},
++        {"/run/mnt/ubuntu-seed/snaps/pc-kernel_1.snap\n", "pc-kernel", "1"},
++        {"/var/lib/snapd/snaps/core22_1234.snap", "core22", "1234"},
++        {"pc-kernel_1.snap", "pc-kernel", "1"},
++        {"/snaps/snapd_2.68.snap", "snapd", "2.68"},
++    };
++    for (size_t i = 0; i < sizeof tests / sizeof tests[0]; ++i) {
++        char name[PATH_MAX + 1] = {0};
++        char rev[PATH_MAX + 1] = {0};
++        int res = sg_snap_name_rev_from_path(tests[i].path, name, sizeof name, rev, sizeof rev);
++        g_assert_cmpint(res, ==, 0);
++        g_assert_cmpstr(name, ==, tests[i].name);
++        g_assert_cmpstr(rev, ==, tests[i].rev);
++    }
++}
++
++static void test_sg_snap_name_rev_from_path__invalid(void) {
++    const char *tests[] = {
++        "",
++        "/snaps/",
++        "/snaps/pc-kernel.snap",
++        "/snaps/pc-kernel_1.txt",
++        "/snaps/_1.snap",
++        "/snaps/pc-kernel_.snap",
++        "/snaps/.snap",
++        "/snaps/pc-kernel",
++    };
++    for (size_t i = 0; i < sizeof tests / sizeof tests[0]; ++i) {
++        char name[PATH_MAX + 1] = {0};
++        char rev[PATH_MAX + 1] = {0};
++        int res = sg_snap_name_rev_from_path(tests[i], name, sizeof name, rev, sizeof rev);
++        g_assert_cmpint(res, ==, -1);
++    }
++}
++
++static void test_sg_snap_name_rev_from_path__small_buffers(void) {
++    char name[4] = {0};
++    char rev[8] = {0};
++    int res = sg_snap_name_rev_from_path("/snaps/pc-kernel_1.snap", name, sizeof name, rev, sizeof rev);
++    g_assert_cmpint(res, ==, -1);
++
++    res = sg_snap_name_rev_from_path("/snaps/pc_1.snap", name, sizeof name, rev, sizeof rev);
++    g_assert_cmpint(res, ==, 0);
++    g_assert_cmpstr(name, ==, "pc");
++    g_assert_cmpstr(rev, ==, "1");
++}
++
++static void __attribute__((constructor)) init(void) {
++    g_test_add_func("/generator-utils/snap_mount_source/squashfs-loop",
++                    test_sg_snap_mount_source__squashfs_loop);
++    g_test_add_func("/generator-utils/snap_mount_source/erofs-loop",
++                    test_sg_snap_mount_source__erofs_loop);
++    g_test_add_func("/generator-utils/snap_mount_source/erofs-file",
++                    test_sg_snap_mount_source__erofs_file);
++    g_test_add_func("/generator-utils/snap_mount_source/erofs-file-newline",
++                    test_sg_snap_mount_source__erofs_file_newline);
++    g_test_add_func("/generator-utils/snap_mount_source/invalid",
++                    test_sg_snap_mount_source__invalid);
++    g_test_add_func("/generator-utils/snap_mount_source/path-too-small",
++                    test_sg_snap_mount_source__path_too_small);
++    g_test_add_func("/generator-utils/snap_name_rev_from_path", test_sg_snap_name_rev_from_path);
++    g_test_add_func("/generator-utils/snap_name_rev_from_path/invalid",
++                    test_sg_snap_name_rev_from_path__invalid);
++    g_test_add_func("/generator-utils/snap_name_rev_from_path/small-buffers",
++                    test_sg_snap_name_rev_from_path__small_buffers);
++}
+diff --git a/cmd/snapd-generator/generator-utils.c b/cmd/snapd-generator/generator-utils.c
+new file mode 100644
+index 0000000000..497476115a
+--- /dev/null
++++ b/cmd/snapd-generator/generator-utils.c
+@@ -0,0 +1,108 @@
++/*
++ * Copyright (C) 2026 Canonical Ltd
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 3 as
++ * published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ *
++ */
++
++#include "generator-utils.h"
++
++#include <stdio.h>
++#include <string.h>
++
++// is_snap_container_type returns whether fs_type is a filesystem type used to
++// mount snap containers.
++static int is_snap_container_type(const char *fs_type) {
++    return strcmp(fs_type, "squashfs") == 0 || strcmp(fs_type, "erofs") == 0;
++}
++
++int sg_snap_mount_source(const char *fs_type, unsigned int dev_major, unsigned int dev_minor,
++                         const char *mount_source, sg_snap_source *source, char *path,
++                         size_t path_size) {
++    if (!is_snap_container_type(fs_type)) {
++        return -1;
++    }
++
++    if (dev_major == SG_MAJOR_LOOP_DEV) {
++        // Both squashfs and EROFS images are mounted through a loop device
++        // when the kernel or util-linux do not support file-backed EROFS.
++        int n = snprintf(path, path_size, "/sys/dev/block/%u:%u/loop/backing_file", dev_major,
++                         dev_minor);
++        if (n < 0 || (size_t)n >= path_size) {
++            return -1;
++        }
++        *source = SG_SNAP_SOURCE_LOOP;
++        return 0;
++    }
++
++    // Only EROFS supports mounting a regular file without a loop device, in
++    // which case the mount source is the snap file.
++    if (strcmp(fs_type, "erofs") == 0 && mount_source != NULL && mount_source[0] == '/') {
++        size_t len = strcspn(mount_source, "\r\n");
++        if (len == 0 || len >= path_size) {
++            return -1;
++        }
++        memcpy(path, mount_source, len);
++        path[len] = '\0';
++        *source = SG_SNAP_SOURCE_FILE;
++        return 0;
++    }
++
++    return -1;
++}
++
++int sg_snap_name_rev_from_path(const char *path, char *name, size_t name_size, char *rev,
++                               size_t rev_size) {
++    // a trailing newline is present when the path was read from
++    // /sys/dev/block/<major>:<minor>/loop/backing_file
++    size_t len = strcspn(path, "\r\n");
++
++    // find the base name
++    size_t base = len;
++    while (base > 0 && path[base - 1] != '/') {
++        base--;
++    }
++    const char *fname = path + base;
++    size_t fname_len = len - base;
++
++    const char *suffix = ".snap";
++    size_t suffix_len = strlen(suffix);
++    if (fname_len <= suffix_len ||
++        strncmp(fname + fname_len - suffix_len, suffix, suffix_len) != 0) {
++        // not a snap file
++        return -1;
++    }
++
++    // the revision is after the last underscore of the name
++    size_t stem_len = fname_len - suffix_len;
++    size_t sep = stem_len;
++    while (sep > 0 && fname[sep - 1] != '_') {
++        sep--;
++    }
++    if (sep == 0 || sep == stem_len) {
++        // no underscore or an empty revision
++        return -1;
++    }
++
++    size_t name_len = sep - 1;
++    size_t rev_len = stem_len - sep;
++    if (name_len == 0 || name_len >= name_size || rev_len >= rev_size) {
++        return -1;
++    }
++
++    memcpy(name, fname, name_len);
++    name[name_len] = '\0';
++    memcpy(rev, fname + sep, rev_len);
++    rev[rev_len] = '\0';
++    return 0;
++}
+diff --git a/cmd/snapd-generator/generator-utils.h b/cmd/snapd-generator/generator-utils.h
+new file mode 100644
+index 0000000000..786a66d14f
+--- /dev/null
++++ b/cmd/snapd-generator/generator-utils.h
+@@ -0,0 +1,72 @@
++/*
++ * Copyright (C) 2026 Canonical Ltd
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 3 as
++ * published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ *
++ */
++
++#ifndef SNAPD_GENERATOR_UTILS_H
++#define SNAPD_GENERATOR_UTILS_H
++
++#include <stddef.h>
++
++// Major device number of loop devices.
++#define SG_MAJOR_LOOP_DEV 7
++
++// Where the file backing a snap container mount is found.
++typedef enum {
++    // The snap is mounted through a loop device, the backing file is listed
++    // in /sys/dev/block/<major>:<minor>/loop/backing_file.
++    SG_SNAP_SOURCE_LOOP,
++    // The snap is mounted directly from the snap file, which is the mount
++    // source (file-backed EROFS).
++    SG_SNAP_SOURCE_FILE,
++} sg_snap_source;
++
++/**
++ * sg_snap_mount_source determines where the file backing a snap container
++ * mount comes from.
++ *
++ * @fs_type: filesystem type of the mount, from mountinfo
++ * @dev_major: major device number of the mount, from mountinfo
++ * @dev_minor: minor device number of the mount, from mountinfo
++ * @mount_source: mount source of the mount, from mountinfo
++ * @source: output, how to find the backing file
++ * @path: output, PATH of the file to read (SG_SNAP_SOURCE_LOOP) or of the
++ *        snap file itself (SG_SNAP_SOURCE_FILE)
++ * @path_size: size of @path
++ *
++ * squashfs and EROFS images can be mounted through a loop device. EROFS
++ * images can also be mounted directly from the snap file when the kernel
++ * supports file-backed EROFS, in which case there is no loop device and the
++ * mount source is the snap file.
++ *
++ * Returns 0 on success, -1 if the mount does not describe a snap container.
++ **/
++int sg_snap_mount_source(const char *fs_type, unsigned int dev_major, unsigned int dev_minor,
++                         const char *mount_source, sg_snap_source *source, char *path,
++                         size_t path_size);
++
++/**
++ * sg_snap_name_rev_from_path extracts the snap name and revision from the path
++ * of a snap file named "<name>_<revision>.snap".
++ *
++ * A trailing newline, as read from /sys/dev/block/<major>:<minor>/loop/backing_file,
++ * is ignored.
++ *
++ * Returns 0 on success, -1 if the path is not the path of a snap file.
++ **/
++int sg_snap_name_rev_from_path(const char *path, char *name, size_t name_size, char *rev,
++                               size_t rev_size);
++
++#endif  // SNAPD_GENERATOR_UTILS_H
+diff --git a/cmd/snapd-generator/main.c b/cmd/snapd-generator/main.c
+index f8fbc30a50..74c79998ee 100644
+--- a/cmd/snapd-generator/main.c
++++ b/cmd/snapd-generator/main.c
+@@ -31,6 +31,7 @@
+ #include "../libsnap-confine-private/mountinfo.h"
+ #include "../libsnap-confine-private/string-utils.h"
+ #include "../libsnap-confine-private/utils.h"
++#include "generator-utils.h"
+ 
+ static sc_mountinfo_entry *find_dir_mountinfo(sc_mountinfo *mounts, const char *mnt_dir) {
+     sc_mountinfo_entry *cur, *root = NULL;
+@@ -103,7 +104,6 @@ static int create_early_mount(const char *normal_dir, const char *what, const ch
+     return 0;
+ }
+ 
+-#define MAJOR_LOOP_DEV 7
+ #define SNAPD_DRIVERS_TREE_DIR "/var/lib/snapd/kernel"
+ #define FIRMWARE_DIR "firmware"
+ #define MODULES_DIR "modules"
+@@ -143,47 +143,42 @@ static int ensure_kernel_drivers_mounts(const char *normal_dir) {
+         // This is not Ubuntu Core / hybrid, do nothing and do not fail
+         return 0;
+     }
+-    // Mount source should be a snap
+-    if (!sc_streq(kern_minfo->fs_type, "squashfs")) {
+-        fprintf(stderr, "unexpected fs type (%s) for %s\n", kern_minfo->fs_type, kern_mnt_dir);
+-        return 1;
+-    }
+-    // We expect a loop device as source
+-    if (kern_minfo->dev_major != MAJOR_LOOP_DEV) {
+-        fprintf(stderr, "mount source %s for %s is not a loop device\n", kern_minfo->mount_source, kern_mnt_dir);
+-        return 1;
+-    }
+-    // Find out backing file
+-    char fname[PATH_MAX + 1] = {0};
+-    sc_must_snprintf(fname, sizeof fname, "/sys/dev/block/%u:%u/loop/backing_file", kern_minfo->dev_major,
+-                     kern_minfo->dev_minor);
+-    FILE *f SC_CLEANUP(sc_cleanup_file) = NULL;
+-    f = fopen(fname, "r");
+-    if (!f) {
+-        fprintf(stderr, "cannot open %s: %m\n", fname);
++    // The mount source must allow to find the snap file. squashfs images
++    // are always mounted through a loop device, EROFS images either through a
++    // loop device or directly from the snap file (file-backed EROFS).
++    sg_snap_source source_kind;
++    char source_path[PATH_MAX + 1] = {0};
++    if (sg_snap_mount_source(kern_minfo->fs_type, kern_minfo->dev_major, kern_minfo->dev_minor,
++                             kern_minfo->mount_source, &source_kind, source_path,
++                             sizeof source_path) != 0) {
++        fprintf(stderr, "unexpected mount of %s (fs type %s, source %s)\n", kern_mnt_dir,
++                kern_minfo->fs_type, kern_minfo->mount_source);
+         return 1;
+     }
++
+     char snap_path[PATH_MAX + 1] = {0};
+-    if (fgets(snap_path, sizeof snap_path, f) == NULL) {
+-        fprintf(stderr, "while reading %s: %m\n", fname);
+-        return 1;
+-    }
+-    // Now parse the snap path
+-    size_t i;
+-    for (i = strlen(snap_path); i > 0 && snap_path[--i] != '/';);
+-    char *snap_fname = snap_path + i + 1;
+-
+-    // snap_fname is expected to contain "<name>_<rev>.snap\n" - fgets includes
+-    // that new line at the end, but anyway we ignore what comes after the dot.
+-    char *saveptr = NULL;
+-    char *snap_name = strtok_r(snap_fname, "_", &saveptr);
+-    if (snap_name == NULL) {
+-        fprintf(stderr, "snap name not found in loop backing file\n");
+-        return 1;
++    if (source_kind == SG_SNAP_SOURCE_LOOP) {
++        // Find out backing file
++        FILE *f SC_CLEANUP(sc_cleanup_file) = NULL;
++        f = fopen(source_path, "r");
++        if (!f) {
++            fprintf(stderr, "cannot open %s: %m\n", source_path);
++            return 1;
++        }
++        if (fgets(snap_path, sizeof snap_path, f) == NULL) {
++            fprintf(stderr, "while reading %s: %m\n", source_path);
++            return 1;
++        }
++    } else {
++        sc_must_snprintf(snap_path, sizeof snap_path, "%s", source_path);
+     }
+-    char *snap_rev = strtok_r(NULL, ".", &saveptr);
+-    if (snap_rev == NULL) {
+-        fprintf(stderr, "snap revision not found in loop backing file\n");
++
++    // snap_path is expected to contain "<name>_<rev>.snap"
++    char snap_name[PATH_MAX + 1] = {0};
++    char snap_rev[PATH_MAX + 1] = {0};
++    if (sg_snap_name_rev_from_path(snap_path, snap_name, sizeof snap_name, snap_rev,
++                                   sizeof snap_rev) != 0) {
++        fprintf(stderr, "snap name and revision not found in %s\n", snap_path);
+         return 1;
+     }
+ 

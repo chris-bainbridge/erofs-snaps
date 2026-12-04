@@ -1,0 +1,611 @@
+From 49cfd0218fbf23f2cddcc06c4bfb993d7a3c2286 Mon Sep 17 00:00:00 2001
+From: Chris Bainbridge <chris.bainbridge@canonical.com>
+Date: Sun, 29 Nov 2026 16:23:12 +0000
+Subject: [PATCH 13/25] cmd/snap-bootstrap: mount snaps with their container
+ type
+
+The initramfs mounts the base, kernel, snapd and gadget snaps with mount
+units that declared the squashfs filesystem type unconditionally, which
+would fail for EROFS containers. Sniff the type of every snap blob with
+snapfile.MountFsType and pass it to the unit writers instead, including
+the /sysroot unit and its dm-verity options, and open the gadget snap
+with snapfile.Open so that EROFS gadgets can be read.
+
+In install mode the mount units are written for the system that will be
+booted after installation, when the snaps have not been copied to the
+target data directory yet. In that case take the container type from the
+seed snap, which is the blob that will be installed.
+
+The dm-verity options are computed over the whole snap file and are not
+container format specific, so they are unaffected by this change.
+
+Squashfs mount units are unchanged.
+
+(cherry picked from commit 59b692b0c2cb21f25a998e55874b190eb71c6fff)
+(cherry picked from commit 314e469dd0828b2a77012abc145715f56ce0d5a6)
+(cherry picked from commit c6d197a2e34a61528e31862cc5a76df72557fc85)
+---
+ cmd/snap-bootstrap/cmd_initramfs_mounts.go    |  56 ++++-
+ .../cmd_initramfs_mounts_classic_test.go      |   4 +
+ .../cmd_initramfs_mounts_run_test.go          |   4 +
+ .../cmd_initramfs_mounts_test.go              |  38 ++-
+ cmd/snap-bootstrap/initramfs_systemd_mount.go |  46 +++-
+ .../initramfs_systemd_mount_internal_test.go  | 233 ++++++++++++++++++
+ 6 files changed, 356 insertions(+), 25 deletions(-)
+ create mode 100644 cmd/snap-bootstrap/initramfs_systemd_mount_internal_test.go
+
+diff --git a/cmd/snap-bootstrap/cmd_initramfs_mounts.go b/cmd/snap-bootstrap/cmd_initramfs_mounts.go
+index b5f1e2e641..6109b97a22 100644
+--- a/cmd/snap-bootstrap/cmd_initramfs_mounts.go
++++ b/cmd/snap-bootstrap/cmd_initramfs_mounts.go
+@@ -63,7 +63,6 @@ import (
+ 	"github.com/snapcore/snapd/snap/naming"
+ 	"github.com/snapcore/snapd/snap/snapdir"
+ 	"github.com/snapcore/snapd/snap/snapfile"
+-	"github.com/snapcore/snapd/snap/squashfs"
+ 	"github.com/snapcore/snapd/sysconfig"
+ 	"github.com/snapcore/snapd/timings"
+ )
+@@ -572,7 +571,8 @@ func doInstall(mst *initramfsMountsState, model *asserts.Model, sysSnaps map[sna
+ 	// initrd-parse-etc.service does the reload, as it detects entries with the
+ 	// x-initrd.mount option.
+ 	hasDriversTree, err := createKernelMounts(
+-		rootfsDir, kernelSnap.SnapName(), kernelSnap.Revision, !isCore)
++		rootfsDir, kernelSnap.SnapName(), kernelSnap.Revision, !isCore,
++		sysSnaps[snap.TypeKernel])
+ 	if err != nil {
+ 		return err
+ 	}
+@@ -1856,7 +1856,7 @@ func generateMountsCommonInstallRecoverStart(mst *initramfsMountsState) (model *
+ 			// unit is not used as it tries to be restarted after the
+ 			// switch root, and fails.
+ 			what := essentialSnap.Path
+-			if err := writeSysrootMountUnit(what, "squashfs", verityOptions); err != nil {
++			if err := writeContainerSysrootMountUnit(what, verityOptions); err != nil {
+ 				return nil, nil, nil, fmt.Errorf(
+ 					"cannot write sysroot.mount (what: %s): %v", what, err)
+ 			}
+@@ -1960,7 +1960,10 @@ func generateMountsCommonInstallRecoverContinue(model *asserts.Model, sysSnaps m
+ 	// finally get the gadget snap from the essential snaps and use it to
+ 	// configure the ephemeral system
+ 	// should only be one seed snap
+-	gadgetSnap := squashfs.New(sysSnaps[snap.TypeGadget].Path)
++	gadgetSnap, err := snapfile.Open(sysSnaps[snap.TypeGadget].Path)
++	if err != nil {
++		return fmt.Errorf("cannot open gadget snap: %v", err)
++	}
+ 
+ 	// we need to configure the ephemeral system with defaults and such using
+ 	// from the seed gadget
+@@ -2029,7 +2032,7 @@ func maybeMountSave(activateContext secboot.ActivateContext, disk *Disk, rootdir
+ 	return true, unlockRes, nil
+ }
+ 
+-func createKernelMounts(runWritableDataDir, kernelName string, rev snap.Revision, isClassic bool) (bool, error) {
++func createKernelMounts(runWritableDataDir, kernelName string, rev snap.Revision, isClassic bool, seedKernelSnap *seed.Snap) (bool, error) {
+ 	driversStandardDir := kernel.DriversTreeDir(runWritableDataDir, kernelName, rev)
+ 	// On UC first boot the drivers dir is initially under
+ 	// _writable_defaults, so we need to check that directory too. But the
+@@ -2052,6 +2055,17 @@ func createKernelMounts(runWritableDataDir, kernelName string, rev snap.Revision
+ 	// 1. Mount unit for the kernel snap
+ 	cpi := snap.MinimalSnapContainerPlaceInfo(kernelName, rev)
+ 	squashfsPath := filepath.Join(runWritableDataDir, dirs.StripRootDir(cpi.MountFile()))
++	// The mount unit is for the system that will be booted, so in install
++	// mode, where the snap has not been copied to the target system data
++	// directory yet, the container format must come from the seed snap.
++	kernelContainerPath := squashfsPath
++	if seedKernelSnap != nil {
++		kernelContainerPath = seedKernelSnap.Path
++	}
++	fsType, err := snapContainerFsType(kernelContainerPath)
++	if err != nil {
++		return false, err
++	}
+ 	// snapRoot is where we will find the /snap directory where
+ 	// snaps/components will be mounted
+ 	// TODO this should use dirs.WritableUbuntuCoreSystemDataDir, but it is
+@@ -2062,13 +2076,13 @@ func createKernelMounts(runWritableDataDir, kernelName string, rev snap.Revision
+ 		snapRoot = "sysroot"
+ 	}
+ 	where := filepath.Join(dirs.GlobalRootDir, snapRoot, dirs.StripRootDir(cpi.MountDir()))
+-	if err := writeInitramfsMountUnit(squashfsPath, where, squashfsUnit); err != nil {
++	if err := writeInitramfsMountUnit(squashfsPath, where, containerUnitType, fsType); err != nil {
+ 		return false, err
+ 	}
+ 
+ 	// 2. Mount units for kernel-modules components
+ 	if err := createKernelModulesMountUnits(
+-		runWritableDataDir, snapRoot, driversDir, kernelName); err != nil {
++		runWritableDataDir, snapRoot, driversDir, kernelName, seedKernelSnap); err != nil {
+ 		return false, err
+ 	}
+ 
+@@ -2076,7 +2090,7 @@ func createKernelMounts(runWritableDataDir, kernelName string, rev snap.Revision
+ 	for _, subDir := range []string{"modules", "firmware"} {
+ 		what := filepath.Join(driversStandardDir, "lib", subDir)
+ 		where := filepath.Join(dirs.GlobalRootDir, "sysroot", "usr", "lib", subDir)
+-		if err := writeInitramfsMountUnit(what, where, bindUnit); err != nil {
++		if err := writeInitramfsMountUnit(what, where, bindUnit, ""); err != nil {
+ 			return false, fmt.Errorf("while creating mount for %s in %s: %v",
+ 				what, where, err)
+ 		}
+@@ -2085,7 +2099,7 @@ func createKernelMounts(runWritableDataDir, kernelName string, rev snap.Revision
+ 	return true, nil
+ }
+ 
+-func createKernelModulesMountUnits(writableRootDir, snapRoot, driversDir, kernelName string) error {
++func createKernelModulesMountUnits(writableRootDir, snapRoot, driversDir, kernelName string, seedKernelSnap *seed.Snap) error {
+ 	// Look for symlinks to kernel components. We care only about links to
+ 	// content in the squashfs, links to $SNAP_DATA will just work as
+ 	// /var/snap will be present before switch root.
+@@ -2111,8 +2125,24 @@ func createKernelModulesMountUnits(writableRootDir, snapRoot, driversDir, kernel
+ 		cpi := snap.MinimalComponentContainerPlaceInfo(
+ 			comp.Component.ComponentName, comp.Revision, kernelName)
+ 		squashfsPath := filepath.Join(writableRootDir, dirs.StripRootDir(cpi.MountFile()))
++		// As for the kernel snap, in install mode the component is still
++		// in the seed and not in the target data directory yet.
++		containerPath := squashfsPath
++		if seedKernelSnap != nil {
++			for _, seedComp := range seedKernelSnap.Components {
++				if seedComp.CompSideInfo.Component.ComponentName == comp.Component.ComponentName &&
++					seedComp.CompSideInfo.Revision == comp.Revision {
++					containerPath = seedComp.Path
++					break
++				}
++			}
++		}
++		fsType, err := snapContainerFsType(containerPath)
++		if err != nil {
++			return err
++		}
+ 		where := filepath.Join(dirs.GlobalRootDir, snapRoot, dirs.StripRootDir(cpi.MountDir()))
+-		if err := writeInitramfsMountUnit(squashfsPath, where, squashfsUnit); err != nil {
++		if err := writeInitramfsMountUnit(squashfsPath, where, containerUnitType, fsType); err != nil {
+ 			return err
+ 		}
+ 	}
+@@ -2380,7 +2410,7 @@ func generateMountsModeRun(mst *initramfsMountsState) error {
+ 
+ 			// TODO: verity data for the mount should be passed here instead of nil
+ 			// once support for verity data in run mode is added
+-			if err := writeSysrootMountUnit(what, "squashfs", nil); err != nil {
++			if err := writeContainerSysrootMountUnit(what, nil); err != nil {
+ 				return fmt.Errorf("cannot write sysroot.mount (what: %s): %v", what, err)
+ 			}
+ 		}
+@@ -2390,7 +2420,7 @@ func generateMountsModeRun(mst *initramfsMountsState) error {
+ 	// InitramfsRunModeSelectSnapsToMount guarantees we do have a kernel in the map.
+ 	kernPlaceInfo := mounts[snap.TypeKernel]
+ 	hasDriversTree, err := createKernelMounts(
+-		rootfsDir, kernPlaceInfo.SnapName(), kernPlaceInfo.SnapRevision(), isClassic)
++		rootfsDir, kernPlaceInfo.SnapName(), kernPlaceInfo.SnapRevision(), isClassic, nil)
+ 	if err != nil {
+ 		return err
+ 	}
+@@ -2421,7 +2451,7 @@ func generateMountsModeRun(mst *initramfsMountsState) error {
+ 			for _, subDir := range []string{"modules", "firmware"} {
+ 				what := filepath.Join(snapMntPt, subDir)
+ 				where := filepath.Join(dirs.GlobalRootDir, "sysroot", "usr", "lib", subDir)
+-				if err := writeInitramfsMountUnit(what, where, bindUnit); err != nil {
++				if err := writeInitramfsMountUnit(what, where, bindUnit, ""); err != nil {
+ 					return fmt.Errorf("while creating mount for %s in %s: %v",
+ 						what, where, err)
+ 				}
+diff --git a/cmd/snap-bootstrap/cmd_initramfs_mounts_classic_test.go b/cmd/snap-bootstrap/cmd_initramfs_mounts_classic_test.go
+index 872972f766..a86541b325 100644
+--- a/cmd/snap-bootstrap/cmd_initramfs_mounts_classic_test.go
++++ b/cmd/snap-bootstrap/cmd_initramfs_mounts_classic_test.go
+@@ -635,6 +635,10 @@ func (s *initramfsClassicMountsSuite) TestInitramfsMountsRunModeWithComponentsHa
+ 	defer restore()
+ 
+ 	s.makeSnapFilesOnEarlyBootUbuntuData(c, s.kernel, s.core20, s.gadget)
++	s.makeComponentFilesOnEarlyBootUbuntuData(c,
++		snap.MinimalComponentContainerPlaceInfo("comp1", snap.R(11), "pc-kernel"),
++		snap.MinimalComponentContainerPlaceInfo("comp2", snap.R(22), "pc-kernel"),
++		snap.MinimalComponentContainerPlaceInfo("comp3", snap.R(33), "pc-kernel"))
+ 	// Create a "drivers tree"
+ 	driversDir := filepath.Join(dirs.GlobalRootDir,
+ 		"/run/mnt/data/var/lib/snapd/kernel/pc-kernel",
+diff --git a/cmd/snap-bootstrap/cmd_initramfs_mounts_run_test.go b/cmd/snap-bootstrap/cmd_initramfs_mounts_run_test.go
+index e883d93b33..dbc2a7f714 100644
+--- a/cmd/snap-bootstrap/cmd_initramfs_mounts_run_test.go
++++ b/cmd/snap-bootstrap/cmd_initramfs_mounts_run_test.go
+@@ -1730,6 +1730,10 @@ func (s *initramfsMountsSuite) TestInitramfsMountsRunModeWithComponentsHappy(c *
+ 	defer restore()
+ 
+ 	s.makeSnapFilesOnEarlyBootUbuntuData(c, s.kernel, s.core20, s.gadget)
++	s.makeComponentFilesOnEarlyBootUbuntuData(c,
++		snap.MinimalComponentContainerPlaceInfo("comp1", snap.R(11), "pc-kernel"),
++		snap.MinimalComponentContainerPlaceInfo("comp2", snap.R(22), "pc-kernel"),
++		snap.MinimalComponentContainerPlaceInfo("comp3", snap.R(33), "pc-kernel"))
+ 	// Create a "drivers tree" with links to kernel-modules components
+ 	driversDir := filepath.Join(dirs.GlobalRootDir,
+ 		"/run/mnt/data/system-data/var/lib/snapd/kernel/pc-kernel",
+diff --git a/cmd/snap-bootstrap/cmd_initramfs_mounts_test.go b/cmd/snap-bootstrap/cmd_initramfs_mounts_test.go
+index 98d68b629b..29fbb99565 100644
+--- a/cmd/snap-bootstrap/cmd_initramfs_mounts_test.go
++++ b/cmd/snap-bootstrap/cmd_initramfs_mounts_test.go
+@@ -50,6 +50,7 @@ import (
+ 	"github.com/snapcore/snapd/seed"
+ 	"github.com/snapcore/snapd/seed/seedtest"
+ 	"github.com/snapcore/snapd/snap"
++	"github.com/snapcore/snapd/snap/snaptest"
+ 	"github.com/snapcore/snapd/systemd"
+ 	"github.com/snapcore/snapd/testutil"
+ )
+@@ -639,22 +640,47 @@ func (s *baseInitramfsMountsSuite) setupSeedGeneric(c *C, modelAssertTime time.T
+ 	s.model = testSeed.MakeSeed(c, s.sysLabel, "my-brand", "my-model", model, nil)
+ }
+ 
+-// makeSnapFilesOnEarlyBootUbuntuData creates the snap files on ubuntu-data as
+-// we
+-func (s *baseInitramfsMountsSuite) makeSnapFilesOnEarlyBootUbuntuData(c *C, snaps ...snap.PlaceInfo) {
++// writeTestContainerFiles creates container files with the given names in the
++// snap blob directory of ubuntu-data on early boot.
++func (s *baseInitramfsMountsSuite) writeTestContainerFiles(c *C, filenames ...string) {
+ 	snapDir := dirs.SnapBlobDirUnder(filepath.Join(dirs.GlobalRootDir, "/run/mnt/data/system-data"))
+ 	if s.isClassic {
+ 		snapDir = dirs.SnapBlobDirUnder(filepath.Join(dirs.GlobalRootDir, "/run/mnt/data"))
+ 	}
+ 	err := os.MkdirAll(snapDir, 0755)
+ 	c.Assert(err, IsNil)
+-	for _, sn := range snaps {
+-		snFilename := sn.Filename()
+-		err = os.WriteFile(filepath.Join(snapDir, snFilename), nil, 0644)
++	// The filesystem type of the mount units is derived from the container
++	// format, so the files must be real (squashfs) snap containers and not
++	// empty placeholders.
++	testSnap := snaptest.MakeTestSnapWithFiles(c, "name: placeholder\nversion: 1", nil)
++	testSnapContent, err := os.ReadFile(testSnap)
++	c.Assert(err, IsNil)
++	for _, fname := range filenames {
++		err = os.WriteFile(filepath.Join(snapDir, fname), testSnapContent, 0644)
+ 		c.Assert(err, IsNil)
+ 	}
+ }
+ 
++// makeSnapFilesOnEarlyBootUbuntuData creates the snap files on ubuntu-data as
++// we
++func (s *baseInitramfsMountsSuite) makeSnapFilesOnEarlyBootUbuntuData(c *C, snaps ...snap.PlaceInfo) {
++	filenames := make([]string, len(snaps))
++	for i, sn := range snaps {
++		filenames[i] = sn.Filename()
++	}
++	s.writeTestContainerFiles(c, filenames...)
++}
++
++// makeComponentFilesOnEarlyBootUbuntuData creates the component files on
++// ubuntu-data as we
++func (s *baseInitramfsMountsSuite) makeComponentFilesOnEarlyBootUbuntuData(c *C, comps ...snap.ContainerPlaceInfo) {
++	filenames := make([]string, len(comps))
++	for i, comp := range comps {
++		filenames[i] = comp.Filename()
++	}
++	s.writeTestContainerFiles(c, filenames...)
++}
++
+ func (s *baseInitramfsMountsSuite) mockProcCmdlineContent(c *C, newContent string) {
+ 	mockProcCmdline := filepath.Join(c.MkDir(), "proc-cmdline")
+ 	err := os.WriteFile(mockProcCmdline, []byte(newContent), 0644)
+diff --git a/cmd/snap-bootstrap/initramfs_systemd_mount.go b/cmd/snap-bootstrap/initramfs_systemd_mount.go
+index d2671ddca6..ffb00629f3 100644
+--- a/cmd/snap-bootstrap/initramfs_systemd_mount.go
++++ b/cmd/snap-bootstrap/initramfs_systemd_mount.go
+@@ -29,6 +29,7 @@ import (
+ 
+ 	"github.com/snapcore/snapd/dirs"
+ 	"github.com/snapcore/snapd/osutil"
++	"github.com/snapcore/snapd/snap/snapfile"
+ 	"github.com/snapcore/snapd/systemd"
+ )
+ 
+@@ -406,11 +407,29 @@ Options=%[4]s
+ type unitType string
+ 
+ const (
+-	bindUnit     unitType = "bind"
+-	squashfsUnit unitType = "squashfs"
++	bindUnit unitType = "bind"
++	// containerUnitType is used for snap container mounts. The type of
++	// the filesystem used to mount the container is not known here, as it
++	// depends on the container format, and is passed to
++	// writeInitramfsMountUnit separately.
++	containerUnitType unitType = "container"
+ )
+ 
+-func writeInitramfsMountUnit(what, where string, utype unitType) error {
++// snapContainerFsType returns the kernel filesystem type, that is "squashfs"
++// or "erofs", needed to mount the snap container at path. The container
++// format is detected by reading the file magic.
++func snapContainerFsType(path string) (string, error) {
++	fsType, err := snapfile.MountFsType(path)
++	if err != nil {
++		return "", err
++	}
++	if fsType == "" {
++		return "", fmt.Errorf("%q is a directory, not a snap container", path)
++	}
++	return fsType, nil
++}
++
++func writeInitramfsMountUnit(what, where string, utype unitType, fsType string) error {
+ 	what = dirs.StripRootDir(what)
+ 	where = dirs.StripRootDir(where)
+ 	unitDir := dirs.SnapRuntimeServicesDirUnder(dirs.GlobalRootDir)
+@@ -421,8 +440,8 @@ func writeInitramfsMountUnit(what, where string, utype unitType) error {
+ 	switch utype {
+ 	case bindUnit:
+ 		unit = fmt.Sprintf(driversUnit, what, where)
+-	case squashfsUnit:
+-		hostFsType, options := systemd.HostFsTypeAndMountOptions("squashfs")
++	case containerUnitType:
++		hostFsType, options := systemd.HostFsTypeAndMountOptions(fsType)
+ 		unit = fmt.Sprintf(containerUnit, what, where, hostFsType, strings.Join(options, ","))
+ 	default:
+ 		return fmt.Errorf("internal error, unknown unit type %s", utype)
+@@ -519,10 +538,25 @@ func writeSysrootMountUnit(what, mntType string, opts fsOpts) (err error) {
+ 	return nil
+ }
+ 
++// writeContainerSysrootMountUnit writes the sysroot.mount unit that mounts the
++// snap container at what. The filesystem type is detected from the container
++// format.
++func writeContainerSysrootMountUnit(what string, opts fsOpts) error {
++	fsType, err := snapContainerFsType(what)
++	if err != nil {
++		return err
++	}
++	return writeSysrootMountUnit(what, fsType, opts)
++}
++
+ // writeSnapMountUnit writes a mount unit for a snap but does not activate it.
+ // It uses destRoot as rootfs under which to store the unit.
+ func writeSnapMountUnit(destRoot, what, where string, unitType systemd.MountUnitType, description string) error {
+-	hostFsType, options := systemd.HostFsTypeAndMountOptions("squashfs")
++	fsType, err := snapContainerFsType(what)
++	if err != nil {
++		return err
++	}
++	hostFsType, options := systemd.HostFsTypeAndMountOptions(fsType)
+ 	mountOptions := &systemd.MountUnitOptions{
+ 		Lifetime:                 systemd.Persistent,
+ 		Description:              description,
+diff --git a/cmd/snap-bootstrap/initramfs_systemd_mount_internal_test.go b/cmd/snap-bootstrap/initramfs_systemd_mount_internal_test.go
+new file mode 100644
+index 0000000000..322fe9fd24
+--- /dev/null
++++ b/cmd/snap-bootstrap/initramfs_systemd_mount_internal_test.go
+@@ -0,0 +1,233 @@
++// -*- Mode: Go; indent-tabs-mode: t -*-
++
++/*
++ * Copyright (C) 2026 Canonical Ltd
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 3 as
++ * published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ *
++ */
++
++package main
++
++import (
++	"fmt"
++	"os"
++	"os/exec"
++	"path/filepath"
++
++	. "gopkg.in/check.v1"
++
++	"github.com/snapcore/snapd/dirs"
++	"github.com/snapcore/snapd/sandbox/selinux"
++	"github.com/snapcore/snapd/snap/erofs"
++	"github.com/snapcore/snapd/snap/squashfs"
++	"github.com/snapcore/snapd/systemd"
++	"github.com/snapcore/snapd/testutil"
++)
++
++type containerMountUnitSuite struct {
++	testutil.BaseTest
++}
++
++var _ = Suite(&containerMountUnitSuite{})
++
++func (s *containerMountUnitSuite) SetUpTest(c *C) {
++	s.BaseTest.SetUpTest(c)
++	dirs.SetRootDir(c.MkDir())
++	s.AddCleanup(func() { dirs.SetRootDir("") })
++	// EROFS and squashfs mounts do not get the SELinux context option
++	// unless SELinux is enabled
++	s.AddCleanup(selinux.MockIsEnabled(func() (bool, error) { return false, nil }))
++}
++
++// buildContainer builds a real snap container of the given type and returns
++// its path.
++func (s *containerMountUnitSuite) buildContainer(c *C, fsType string) string {
++	srcDir := filepath.Join(dirs.GlobalRootDir, "src")
++	err := os.MkdirAll(filepath.Join(srcDir, "meta"), 0755)
++	c.Assert(err, IsNil)
++	err = os.WriteFile(filepath.Join(srcDir, "meta", "snap.yaml"),
++		[]byte("name: foo\nversion: 1"), 0644)
++	c.Assert(err, IsNil)
++
++	containerPath := filepath.Join(dirs.GlobalRootDir, "snaps", "foo_1.snap")
++	err = os.MkdirAll(filepath.Dir(containerPath), 0755)
++	c.Assert(err, IsNil)
++	switch fsType {
++	case "squashfs":
++		err = squashfs.New(containerPath).Build(srcDir, &squashfs.BuildOpts{SnapType: "app"})
++		c.Assert(err, IsNil)
++	case "erofs":
++		if _, err := exec.LookPath("mkfs.erofs"); err != nil {
++			c.Skip("mkfs.erofs not available")
++		}
++		buildSn := erofs.New(containerPath)
++		defer buildSn.Close()
++		err = buildSn.Build(srcDir, &erofs.BuildOpts{SnapType: "app"})
++		c.Assert(err, IsNil)
++	default:
++		c.Fatalf("unexpected container type %q", fsType)
++	}
++	return containerPath
++}
++
++func (s *containerMountUnitSuite) TestSnapContainerFsType(c *C) {
++	for _, fsType := range []string{"squashfs", "erofs"} {
++		containerPath := s.buildContainer(c, fsType)
++		detected, err := snapContainerFsType(containerPath)
++		c.Assert(err, IsNil)
++		c.Check(detected, Equals, fsType)
++	}
++}
++
++func (s *containerMountUnitSuite) TestSnapContainerFsTypeErrors(c *C) {
++	// a directory is not a container, it is a snap try directory
++	_, err := snapContainerFsType(c.MkDir())
++	c.Assert(err, ErrorMatches, `.* is a directory, not a snap container`)
++
++	notASnap := filepath.Join(c.MkDir(), "not-a-snap")
++	err = os.WriteFile(notASnap, []byte("not a snap container"), 0644)
++	c.Assert(err, IsNil)
++	_, err = snapContainerFsType(notASnap)
++	c.Assert(err, ErrorMatches, `cannot determine the container format of .*`)
++}
++
++func (s *containerMountUnitSuite) TestInitramfsMountUnitContainerTypes(c *C) {
++	// the unit is unchanged for squashfs containers
++	expected := map[string]string{
++		"squashfs": `[Unit]
++Description=Mount for kernel snap
++DefaultDependencies=no
++After=initrd-parse-etc.service
++Before=initrd-fs.target
++Before=umount.target
++Conflicts=umount.target
++
++[Mount]
++What=%[1]s
++Where=%[2]s
++Type=squashfs
++Options=nodev,ro,x-gdu.hide,x-gvfs-hide
++`,
++		"erofs": `[Unit]
++Description=Mount for kernel snap
++DefaultDependencies=no
++After=initrd-parse-etc.service
++Before=initrd-fs.target
++Before=umount.target
++Conflicts=umount.target
++
++[Mount]
++What=%[1]s
++Where=%[2]s
++Type=erofs
++Options=nodev,ro,x-gdu.hide,x-gvfs-hide
++`,
++	}
++
++	for fsType, expContent := range expected {
++		where := filepath.Join(dirs.GlobalRootDir, "run/mnt", fsType)
++		containerPath := s.buildContainer(c, fsType)
++		detected, err := snapContainerFsType(containerPath)
++		c.Assert(err, IsNil)
++		c.Assert(detected, Equals, fsType)
++
++		err = writeInitramfsMountUnit(containerPath, where, containerUnitType, detected)
++		c.Assert(err, IsNil, Commentf(fsType))
++
++		unitName := systemd.EscapeUnitNamePath(dirs.StripRootDir(where)) + ".mount"
++		unitPath := filepath.Join(dirs.SnapRuntimeServicesDirUnder(dirs.GlobalRootDir), unitName)
++		c.Check(unitPath, testutil.FileEquals,
++			fmt.Sprintf(expContent, dirs.StripRootDir(containerPath), dirs.StripRootDir(where)),
++			Commentf(fsType))
++
++		wantsPath := filepath.Join(dirs.SnapRuntimeServicesDirUnder(dirs.GlobalRootDir),
++			"initrd-fs.target.wants", unitName)
++		target, err := os.Readlink(wantsPath)
++		c.Assert(err, IsNil)
++		c.Check(target, Equals, "../"+unitName)
++	}
++}
++
++func (s *containerMountUnitSuite) TestContainerSysrootMountUnit(c *C) {
++	unitPath := filepath.Join(dirs.SnapRuntimeServicesDirUnder(dirs.GlobalRootDir), "sysroot.mount")
++
++	for _, tc := range []struct {
++		fsType    string
++		options   string
++		verityOpt *dmVerityOptions
++	}{
++		{fsType: "squashfs"},
++		{fsType: "erofs"},
++		{
++			fsType:  "squashfs",
++			options: "\nOptions=verity.roothash=1234,verity.hashdevice=/var/lib/snapd/snaps/foo_1.snap.verity",
++			verityOpt: &dmVerityOptions{
++				RootHash:   "1234",
++				HashDevice: "/var/lib/snapd/snaps/foo_1.snap.verity",
++			},
++		},
++		{
++			fsType:  "erofs",
++			options: "\nOptions=verity.roothash=1234,verity.hashdevice=/var/lib/snapd/snaps/foo_1.snap.verity",
++			verityOpt: &dmVerityOptions{
++				RootHash:   "1234",
++				HashDevice: "/var/lib/snapd/snaps/foo_1.snap.verity",
++			},
++		},
++	} {
++		containerPath := s.buildContainer(c, tc.fsType)
++		err := writeContainerSysrootMountUnit(containerPath, tc.verityOpt)
++		c.Assert(err, IsNil, Commentf(tc.fsType))
++
++		c.Check(unitPath, testutil.FileEquals, fmt.Sprintf(`[Unit]
++DefaultDependencies=no
++Before=initrd-root-fs.target
++After=snap-initramfs-mounts.service
++Before=umount.target
++Conflicts=umount.target
++
++[Mount]
++What=%s
++Where=/sysroot
++Type=%s%s
++`, dirs.StripRootDir(containerPath), tc.fsType, tc.options), Commentf(tc.fsType))
++
++		target, err := os.Readlink(filepath.Join(
++			dirs.SnapRuntimeServicesDirUnder(dirs.GlobalRootDir),
++			"initrd-root-fs.target.wants", "sysroot.mount"))
++		c.Assert(err, IsNil)
++		c.Check(target, Equals, "../sysroot.mount")
++	}
++}
++
++func (s *containerMountUnitSuite) TestWriteSnapMountUnitErofs(c *C) {
++	containerPath := s.buildContainer(c, "erofs")
++	destRoot := c.MkDir()
++
++	err := writeSnapMountUnit(destRoot, containerPath,
++		filepath.Join(dirs.GlobalRootDir, "snap/snapd/1"),
++		systemd.RegularMountUnit, "Mount unit for snapd, revision 1")
++	c.Assert(err, IsNil)
++
++	unitPath := filepath.Join(dirs.SnapServicesDirUnder(destRoot), "snap-snapd-1.mount")
++	c.Check(unitPath, testutil.FileContains, "\nType=erofs\n")
++	c.Check(unitPath, testutil.FileContains, "Options=nodev,ro,x-gdu.hide,x-gvfs-hide\n")
++
++	for _, target := range []string{"multi-user.target.wants", "snapd.mounts.target.wants"} {
++		linkPath := filepath.Join(dirs.SnapServicesDirUnder(destRoot), target, "snap-snapd-1.mount")
++		link, err := os.Readlink(linkPath)
++		c.Assert(err, IsNil, Commentf(target))
++		c.Check(link, Equals, filepath.Join(dirs.SnapServicesDir, "snap-snapd-1.mount"))
++	}
++}

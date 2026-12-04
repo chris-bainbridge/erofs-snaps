@@ -1,0 +1,110 @@
+From 5fca2c858caf49d468d07d38987963e2554a88e1 Mon Sep 17 00:00:00 2001
+From: Chris Bainbridge <chris.bainbridge@canonical.com>
+Date: Tue, 1 Dec 2026 03:30:16 +0000
+Subject: [PATCH 1/1] configstate: allow configuring homedirs on Ubuntu Core
+ (PoC)
+
+Current master refuses to configure core.homedirs on Ubuntu Core, with a
+note that it only waits for a spread test.  The Ubuntu Core Desktop image
+configures it at boot (gdm-homedirs.service runs "snap set system
+homedirs=/run/gdm3/home") and the UC Desktop snapd fork, which the image's
+snapd snap is built from, permits it; with the guard in place gdm.service
+does not start at all on an otherwise correct image.
+
+This is a local PoC revert, not an upstream proposal: it keeps the EROFS
+seed images' behaviour identical to the baseline image's snapd.  The
+upstream test of the guard is skipped, not deleted, so a rebase onto a
+snapd that has the spread test shows the remaining difference.
+---
+ overlord/configstate/configcore/homedirs.go   | 15 +++----
+ .../configstate/configcore/homedirs_test.go   | 43 +++----------------
+ 2 files changed, 13 insertions(+), 45 deletions(-)
+
+diff --git a/overlord/configstate/configcore/homedirs.go b/overlord/configstate/configcore/homedirs.go
+index bef64c3285..a65d041614 100644
+--- a/overlord/configstate/configcore/homedirs.go
++++ b/overlord/configstate/configcore/homedirs.go
+@@ -135,14 +135,13 @@ func handleHomedirsConfiguration(dev sysconfig.Device, tr ConfGetter, opts *fsOn
+ 		return nil
+ 	}
+ 
+-	// XXX: Check after verifying no change is done to the actual option as the handler
+-	// is still invoked.
+-	if !dev.Classic() {
+-		// There is no specific reason this can not be supported on core, but to
+-		// remove this check, we need a spread test verifying this does indeed work
+-		// on core as well.
+-		return fmt.Errorf("configuration of homedir locations on Ubuntu Core is currently unsupported. Please report a bug if you need it")
+-	}
++	// XXX: C.2 local PoC only, not for upstream.  Current master refuses to
++	// configure homedirs on Ubuntu Core; the Ubuntu Core Desktop image
++	// configures it in gdm-homedirs.service and the UC Desktop snapd fork
++	// (which the image's snapd snap is built from) allows it.  Keep the
++	// fork's behaviour so the EROFS seed images behave like the baseline,
++	// and drop this revert once the fork is rebased onto a snapd that has
++	// the spread test the upstream guard asks for.
+ 
+ 	if err := updateHomedirsConfig(conf, opts); err != nil {
+ 		return err
+diff --git a/overlord/configstate/configcore/homedirs_test.go b/overlord/configstate/configcore/homedirs_test.go
+index 32b8b5a09b..82469fd1d6 100644
+--- a/overlord/configstate/configcore/homedirs_test.go
++++ b/overlord/configstate/configcore/homedirs_test.go
+@@ -31,7 +31,6 @@ import (
+ 	"github.com/snapcore/snapd/osutil"
+ 	"github.com/snapcore/snapd/overlord/configstate/configcore"
+ 	"github.com/snapcore/snapd/sandbox/apparmor"
+-	"github.com/snapcore/snapd/testutil"
+ )
+ 
+ type homedirsSuite struct {
+@@ -272,43 +271,13 @@ func (s *homedirsSuite) TestConfigureHomedirsEmptyHappy(c *C) {
+ 	c.Check(passedHomeDirs, HasLen, 0)
+ }
+ 
++// C.2 local PoC: this tree carries the Ubuntu Core Desktop fork's
++// behaviour (homedirs is configurable on Core) instead of the upstream
++// guard, because the UC Desktop image configures it in gdm-homedirs.service
++// (see the XXX note in handleHomedirsConfiguration).  Skip upstream's test
++// of the guard rather than delete it, so a rebase shows the difference.
+ func (s *homedirsSuite) TestConfigureHomedirsNotOnCore(c *C) {
+-	reloadProfilesCallCount := 0
+-	restore := configcore.MockApparmorReloadAllSnapProfiles(func() error {
+-		reloadProfilesCallCount++
+-		return nil
+-	})
+-	defer restore()
+-
+-	var tunableHomedirs []string
+-	restore = configcore.MockApparmorUpdateHomedirsTunable(func(paths []string) error {
+-		tunableHomedirs = paths
+-		return nil
+-	})
+-	defer restore()
+-
+-	var setupSnapConfineSnippetsCalls int
+-	restore = configcore.MockApparmorSetupSnapConfineSnippets(func() (bool, error) {
+-		setupSnapConfineSnippetsCalls++
+-		return false, nil
+-	})
+-	defer restore()
+-
+-	err := configcore.FilesystemOnlyRun(coreDev, &mockConf{
+-		state: s.state,
+-		changes: map[string]any{
+-			"homedirs": "/home/existingDir",
+-		},
+-	})
+-	c.Check(err, ErrorMatches, `configuration of homedir locations on Ubuntu Core is currently unsupported. Please report a bug if you need it`)
+-
+-	// Verify config file doesn't exist
+-	c.Check(dirs.SnapSystemParamsUnder(dirs.GlobalRootDir), testutil.FileAbsent)
+-
+-	// And that nothing happened.
+-	c.Check(tunableHomedirs, HasLen, 0)
+-	c.Check(reloadProfilesCallCount, Equals, 0)
+-	c.Check(setupSnapConfineSnippetsCalls, Equals, 0)
++	c.Skip("C.2 PoC: upstream guard against configuring homedirs on Core is reverted")
+ }
+ 
+ func (s *homedirsSuite) TestupdateHomedirsConfig(c *C) {

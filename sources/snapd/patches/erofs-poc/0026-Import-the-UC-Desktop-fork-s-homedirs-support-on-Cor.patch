@@ -1,0 +1,185 @@
+From 404b27d16407c943755ec006d6339e91047254ba Mon Sep 17 00:00:00 2001
+From: Chris Bainbridge <chris.bainbridge@canonical.com>
+Date: Tue, 1 Dec 2026 04:37:17 +0000
+Subject: [PATCH 26/27] Import the UC Desktop fork's homedirs support on Core
+
+Upstream snapd refuses to configure core.homedirs on Ubuntu Core and
+writes the AppArmor tunable to /etc/apparmor.d/tunables/home.d, which is
+read-only on Core.  Removing only the guard is not enough: on a UC
+Desktop image the write fails with "read-only file system", so
+gdm-homedirs.service fails, gdm.service fails on that dependency and no
+session starts (seen on the first EROFS variant smoke boots).
+
+Take the Ubuntu Core Desktop snapd fork's implementation instead
+(9ddbbda103 there): on Core write the tunable to the writable
+/var/lib/snapd/apparmor/home-dirs, require the parser's
+include-if-exists feature, add both the HOMEDIRS and HOME tunables, and
+emit an "#include if exists" of that file into the generated profiles.
+The snap-confine homedirs snippet also gains the per-user directory
+rules the fork has.
+
+Only the homedirs half of that fork commit is taken here; its
+gdm-session-control interface half belongs to a different feature and
+is not imported.
+---
+ interfaces/apparmor/backend.go              | 12 ++++++++
+ interfaces/apparmor/template.go             |  3 ++
+ overlord/configstate/configcore/homedirs.go |  9 ------
+ sandbox/apparmor/apparmor.go                | 33 ++++++++++++++++++---
+ sandbox/apparmor/profile.go                 |  2 ++
+ 5 files changed, 46 insertions(+), 13 deletions(-)
+
+diff --git a/interfaces/apparmor/backend.go b/interfaces/apparmor/backend.go
+index 2134219d5b..a3d6fa9ae4 100644
+--- a/interfaces/apparmor/backend.go
++++ b/interfaces/apparmor/backend.go
+@@ -764,6 +764,12 @@ func addUpdateNSProfile(snapInfo *snap.Info, snippets string, content map[string
+ 				return `#include if exists "/etc/apparmor.d/tunables/home.d"`
+ 			}
+ 			return ""
++		case "###INCLUDE_IF_EXISTS_SNAPD_HOMEDIRS_TUNABLE###":
++			features, _ := parserFeatures()
++			if strutil.ListContains(features, "include-if-exists") {
++				return `#include if exists "` + apparmor_sandbox.SnapdHomedirsTunablePath + `"`
++			}
++			return ""
+ 		default:
+ 			if snapdenv.Testing() || osutil.IsTestBinary() {
+ 				panic(fmt.Sprintf("cannot expand snippet for pattern %q", placeholder))
+@@ -977,6 +983,12 @@ func (b *Backend) addContent(securityTag string, snapInfo *snap.Info, cmdName st
+ 				return `#include if exists "/etc/apparmor.d/tunables/home.d"`
+ 			}
+ 			return ""
++		case "###INCLUDE_IF_EXISTS_SNAPD_HOMEDIRS_TUNABLE###":
++			features, _ := parserFeatures()
++			if strutil.ListContains(features, "include-if-exists") {
++				return `#include if exists "` + apparmor_sandbox.SnapdHomedirsTunablePath + `"`
++			}
++			return ""
+ 		case "###VAR###":
+ 			return templateVariables(snapInfo, securityTag, cmdName)
+ 		case "###PROFILEATTACH###":
+diff --git a/interfaces/apparmor/template.go b/interfaces/apparmor/template.go
+index 702b0735bb..1d49b73f8c 100644
+--- a/interfaces/apparmor/template.go
++++ b/interfaces/apparmor/template.go
+@@ -66,6 +66,7 @@ var templateCommon = `
+ #include <tunables/global>
+ 
+ ###INCLUDE_SYSTEM_TUNABLES_HOME_D_WITH_VENDORED_APPARMOR###
++###INCLUDE_IF_EXISTS_SNAPD_HOMEDIRS_TUNABLE###
+ ###INCLUDE_IF_EXISTS_SNAP_TUNING###
+ 
+ # snapd supports the concept of 'parallel installs' where snaps with the same
+@@ -902,6 +903,7 @@ var classicTemplate = `
+ #include <tunables/global>
+ 
+ ###INCLUDE_SYSTEM_TUNABLES_HOME_D_WITH_VENDORED_APPARMOR###
++###INCLUDE_IF_EXISTS_SNAPD_HOMEDIRS_TUNABLE###
+ 
+ ###VAR###
+ 
+@@ -1003,6 +1005,7 @@ var updateNSTemplate = `
+ #include <tunables/global>
+ 
+ ###INCLUDE_SYSTEM_TUNABLES_HOME_D_WITH_VENDORED_APPARMOR###
++###INCLUDE_IF_EXISTS_SNAPD_HOMEDIRS_TUNABLE###
+ 
+ profile snap-update-ns.###SNAP_INSTANCE_NAME### flags=(attach_disconnected) {
+   # The next four rules mirror those above. We want to be able to read
+diff --git a/overlord/configstate/configcore/homedirs.go b/overlord/configstate/configcore/homedirs.go
+index bef64c3285..71fecbcf66 100644
+--- a/overlord/configstate/configcore/homedirs.go
++++ b/overlord/configstate/configcore/homedirs.go
+@@ -135,15 +135,6 @@ func handleHomedirsConfiguration(dev sysconfig.Device, tr ConfGetter, opts *fsOn
+ 		return nil
+ 	}
+ 
+-	// XXX: Check after verifying no change is done to the actual option as the handler
+-	// is still invoked.
+-	if !dev.Classic() {
+-		// There is no specific reason this can not be supported on core, but to
+-		// remove this check, we need a spread test verifying this does indeed work
+-		// on core as well.
+-		return fmt.Errorf("configuration of homedir locations on Ubuntu Core is currently unsupported. Please report a bug if you need it")
+-	}
+-
+ 	if err := updateHomedirsConfig(conf, opts); err != nil {
+ 		return err
+ 	}
+diff --git a/sandbox/apparmor/apparmor.go b/sandbox/apparmor/apparmor.go
+index 3797f2a5b7..0337b95a4e 100644
+--- a/sandbox/apparmor/apparmor.go
++++ b/sandbox/apparmor/apparmor.go
+@@ -45,6 +45,10 @@ var (
+ 	osutilAtomicWrite = osutil.AtomicWrite
+ )
+ 
++// SnapdHomedirsTunablePath is the writable include used for configured home
++// directories on Ubuntu Core.
++const SnapdHomedirsTunablePath = "/var/lib/snapd/apparmor/home-dirs"
++
+ // ValidateNoAppArmorRegexp will check that the given string does not
+ // contain AppArmor regular expressions (AARE), double quotes or \0.
+ // Note that to check the inverse of this, that is that a string has
+@@ -1022,15 +1026,27 @@ func tryAppArmorParserFeature(cmd *exec.Cmd, flags []string, rule string) error
+ func UpdateHomedirsTunable(homedirs []string) error {
+ 	homeTunableDir := filepath.Join(ConfDir, "tunables/home.d")
+ 	tunableFilePath := filepath.Join(homeTunableDir, "snapd")
++	core := dirs.WritableMountPath != dirs.GlobalRootDir
++	if core {
++		tunableFilePath = filepath.Join(dirs.GlobalRootDir, strings.TrimPrefix(SnapdHomedirsTunablePath, "/"))
++		homeTunableDir = filepath.Dir(tunableFilePath)
++	}
+ 
+-	// If the file is not there and `homedirs` is empty, do nothing; this is
+-	// not just an optimisation, but a necessity in Ubuntu Core: the
+-	// /etc/apparmor.d/ tree is read-only, and attempting to create the file
+-	// would generate an error.
++	// If the file is not there and `homedirs` is empty, there is nothing to do.
+ 	if len(homedirs) == 0 && !osutil.FileExists(tunableFilePath) {
+ 		return nil
+ 	}
+ 
++	if core && len(homedirs) > 0 {
++		features, err := ParserFeatures()
++		if err != nil {
++			return fmt.Errorf("cannot determine AppArmor parser features: %v", err)
++		}
++		if !strutil.ListContains(features, "include-if-exists") {
++			return errors.New("AppArmor parser does not support include-if-exists, required for non-standard home directories on Ubuntu Core")
++		}
++	}
++
+ 	if err := osMkdirAll(homeTunableDir, 0755); err != nil {
+ 		return fmt.Errorf("cannot create AppArmor tunable directory: %v", err)
+ 	}
+@@ -1046,6 +1062,15 @@ func UpdateHomedirsTunable(homedirs []string) error {
+ 		}
+ 		contents.Write([]byte("\n"))
+ 	}
++	if core && len(homedirs) > 0 {
++		contents.Write([]byte("@{HOME}+="))
++		separator := ""
++		for _, dir := range homedirs {
++			fmt.Fprintf(contents, `%s"%s/*/"`, separator, strings.TrimRight(dir, "/"))
++			separator = " "
++		}
++		contents.Write([]byte("\n"))
++	}
+ 	return osutilAtomicWrite(tunableFilePath, contents, 0644, 0)
+ }
+ 
+diff --git a/sandbox/apparmor/profile.go b/sandbox/apparmor/profile.go
+index 63035d1103..d34831a8f0 100644
+--- a/sandbox/apparmor/profile.go
++++ b/sandbox/apparmor/profile.go
+@@ -252,6 +252,8 @@ func snapConfineHomedirsSnippet(homedirs []string) string {
+ 		for path := trimmedHomedir; path != "/"; path = filepath.Dir(path) {
+ 			builder.WriteString(fmt.Sprintf("\"%s/\" rw,\n", path))
+ 		}
++		builder.WriteString(fmt.Sprintf("\"%s/*/\" rw,\n", trimmedHomedir))
++		builder.WriteString(fmt.Sprintf("\"%s/*/snap/{,*/,*/*/}\" rw,\n", trimmedHomedir))
+ 		bindPath := path.Join("/tmp", "snap-private-tmp", "snap.rootfs_*", trimmedHomedir)
+ 		builder.WriteString(fmt.Sprintf("mount options=(rw rbind) \"%s/\" -> \"%s/\",\n\n", trimmedHomedir, bindPath))
+ 	}

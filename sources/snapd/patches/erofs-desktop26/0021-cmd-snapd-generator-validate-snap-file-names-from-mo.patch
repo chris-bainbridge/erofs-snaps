@@ -1,0 +1,260 @@
+From 3e6be2e73467c533d24c6c1f7239941c87d818ea Mon Sep 17 00:00:00 2001
+From: Chris Bainbridge <chris.bainbridge@canonical.com>
+Date: Sun, 29 Nov 2026 17:38:53 +0000
+Subject: [PATCH 21/25] cmd/snapd-generator: validate snap file names from
+ mountinfo
+
+The generator derives the snap name and revision from the path of the
+file backing a snap mount and then uses them to build a path below
+/var/lib/snapd/kernel. The name and revision were copied from whatever
+followed the last '_', without checking the snap naming grammar, so an
+unexpected mount (or a crafted one) could inject path components or
+odd revisions into the generated early-mount unit.
+
+Validate both parts in sg_snap_name_rev_from_path: names are lowercase
+ASCII letters, digits and dashes, 2 to 40 characters, with no leading,
+trailing or consecutive dashes, and revisions are decimal or "x"
+followed by decimal digits, as in snapd's own grammar. Something like
+"snapd_2.68.snap" (a version, not a revision) is no longer accepted.
+
+mountinfo escapes whitespace and backslashes in paths as octal
+sequences ("\\040" for a space). Decode those in the mount source of a
+file-backed EROFS mount instead of using the escaped path, and reject
+paths with invalid escapes or NUL bytes rather than guessing.
+
+Tests cover valid and invalid names and revisions, escape decoding and
+invalid escapes.
+
+(cherry picked from commit 4133b4075c25c7e41efcf0a88d98e8d3fc4720fc)
+(cherry picked from commit 9d7757a6aca47131db0942f441e8eca91e2295e4)
+(cherry picked from commit 484eeca358ab7839de9e87ff3e7fa829f3d8147e)
+---
+ cmd/snapd-generator/generator-utils-test.c |  50 +++++++++-
+ cmd/snapd-generator/generator-utils.c      | 108 ++++++++++++++++++++-
+ 2 files changed, 152 insertions(+), 6 deletions(-)
+
+diff --git a/cmd/snapd-generator/generator-utils-test.c b/cmd/snapd-generator/generator-utils-test.c
+index 8601be8d32..4b868119dd 100644
+--- a/cmd/snapd-generator/generator-utils-test.c
++++ b/cmd/snapd-generator/generator-utils-test.c
+@@ -94,6 +94,35 @@ static void test_sg_snap_mount_source__path_too_small(void) {
+     g_assert_cmpint(res, ==, -1);
+ }
+ 
++static void test_sg_snap_mount_source__erofs_file_escaped(void) {
++    sg_snap_source source;
++    char path[PATH_MAX + 1] = {0};
++    // mountinfo escapes the space as \040
++    int res = sg_snap_mount_source("erofs", 0, 47,
++                                   "/var/lib/snapd/snaps/pc-kernel_1.snap\\040x", &source, path,
++                                   sizeof path);
++    g_assert_cmpint(res, ==, 0);
++    g_assert_cmpint(source, ==, SG_SNAP_SOURCE_FILE);
++    g_assert_cmpstr(path, ==, "/var/lib/snapd/snaps/pc-kernel_1.snap x");
++}
++
++static void test_sg_snap_mount_source__erofs_file_bad_escape(void) {
++    const char *tests[] = {
++        // truncated escape
++        "/var/lib/snapd/snaps/pc\\04",
++        // not octal
++        "/var/lib/snapd/snaps/pc\\099",
++        // NUL byte
++        "/var/lib/snapd/snaps/pc\\000",
++    };
++    for (size_t i = 0; i < sizeof tests / sizeof tests[0]; ++i) {
++        sg_snap_source source;
++        char path[PATH_MAX + 1] = {0};
++        int res = sg_snap_mount_source("erofs", 0, 47, tests[i], &source, path, sizeof path);
++        g_assert_cmpint(res, ==, -1);
++    }
++}
++
+ static void test_sg_snap_name_rev_from_path(void) {
+     const struct {
+         const char *path;
+@@ -104,7 +133,10 @@ static void test_sg_snap_name_rev_from_path(void) {
+         {"/run/mnt/ubuntu-seed/snaps/pc-kernel_1.snap\n", "pc-kernel", "1"},
+         {"/var/lib/snapd/snaps/core22_1234.snap", "core22", "1234"},
+         {"pc-kernel_1.snap", "pc-kernel", "1"},
+-        {"/snaps/snapd_2.68.snap", "snapd", "2.68"},
++        // a local revision
++        {"/var/lib/snapd/snaps/hello_x1.snap", "hello", "x1"},
++        // a path that mountinfo would have escaped, after decoding
++        {"/var/lib/snapd/snaps/my-snap_42.snap", "my-snap", "42"},
+     };
+     for (size_t i = 0; i < sizeof tests / sizeof tests[0]; ++i) {
+         char name[PATH_MAX + 1] = {0};
+@@ -114,6 +146,18 @@ static void test_sg_snap_name_rev_from_path(void) {
+         g_assert_cmpstr(name, ==, tests[i].name);
+         g_assert_cmpstr(rev, ==, tests[i].rev);
+     }
++
++    // a name of the maximum length is still accepted
++    char path[PATH_MAX + 1] = {0};
++    char longname[SG_SNAP_NAME_MAX_LEN + 1] = {0};
++    memset(longname, 'a', SG_SNAP_NAME_MAX_LEN);
++    g_assert_cmpint(snprintf(path, sizeof path, "/snaps/%s_1.snap", longname), >, 0);
++    char name[PATH_MAX + 1] = {0};
++    char rev[PATH_MAX + 1] = {0};
++    int res = sg_snap_name_rev_from_path(path, name, sizeof name, rev, sizeof rev);
++    g_assert_cmpint(res, ==, 0);
++    g_assert_cmpstr(name, ==, longname);
++    g_assert_cmpstr(rev, ==, "1");
+ }
+ 
+ static void test_sg_snap_name_rev_from_path__invalid(void) {
+@@ -156,6 +200,10 @@ static void __attribute__((constructor)) init(void) {
+                     test_sg_snap_mount_source__erofs_file);
+     g_test_add_func("/generator-utils/snap_mount_source/erofs-file-newline",
+                     test_sg_snap_mount_source__erofs_file_newline);
++    g_test_add_func("/generator-utils/snap_mount_source/erofs-file-escaped",
++                    test_sg_snap_mount_source__erofs_file_escaped);
++    g_test_add_func("/generator-utils/snap_mount_source/erofs-file-bad-escape",
++                    test_sg_snap_mount_source__erofs_file_bad_escape);
+     g_test_add_func("/generator-utils/snap_mount_source/invalid",
+                     test_sg_snap_mount_source__invalid);
+     g_test_add_func("/generator-utils/snap_mount_source/path-too-small",
+diff --git a/cmd/snapd-generator/generator-utils.c b/cmd/snapd-generator/generator-utils.c
+index 497476115a..942ecacd5c 100644
+--- a/cmd/snapd-generator/generator-utils.c
++++ b/cmd/snapd-generator/generator-utils.c
+@@ -20,12 +20,103 @@
+ #include <stdio.h>
+ #include <string.h>
+ 
++// Limits of a valid snap name, matching snapd's naming rules.
++#define SG_SNAP_NAME_MIN_LEN 2
++#define SG_SNAP_NAME_MAX_LEN 40
++
++// Maximum number of digits accepted in a revision.
++#define SG_SNAP_REV_MAX_LEN 10
++
+ // is_snap_container_type returns whether fs_type is a filesystem type used to
+ // mount snap containers.
+ static int is_snap_container_type(const char *fs_type) {
+     return strcmp(fs_type, "squashfs") == 0 || strcmp(fs_type, "erofs") == 0;
+ }
+ 
++// is_snap_name returns whether name is a valid snap name: lowercase ASCII
++// letters, digits and dashes only, at least two characters long, not starting
++// or ending with a dash and without consecutive dashes.
++static int is_snap_name(const char *name, size_t len) {
++    if (len < SG_SNAP_NAME_MIN_LEN || len > SG_SNAP_NAME_MAX_LEN) {
++        return 0;
++    }
++    if (name[0] == '-' || name[len - 1] == '-') {
++        return 0;
++    }
++    for (size_t i = 0; i < len; ++i) {
++        char c = name[i];
++        if (c == '-') {
++            if (i > 0 && name[i - 1] == '-') {
++                return 0;
++            }
++            continue;
++        }
++        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))) {
++            return 0;
++        }
++    }
++    return 1;
++}
++
++// is_snap_revision returns whether rev is a valid revision in a snap file
++// name: a decimal store revision, or a local revision of the form "x<digits>".
++static int is_snap_revision(const char *rev, size_t len) {
++    if (len == 0) {
++        return 0;
++    }
++    size_t i = 0;
++    if (rev[0] == 'x') {
++        i = 1;
++        if (len == 1) {
++            return 0;
++        }
++    }
++    if (len - i > SG_SNAP_REV_MAX_LEN) {
++        return 0;
++    }
++    for (; i < len; ++i) {
++        if (rev[i] < '0' || rev[i] > '9') {
++            return 0;
++        }
++    }
++    return 1;
++}
++
++// unescape_mountinfo decodes the octal escapes ("\040" and friends) that
++// mountinfo uses for whitespace and backslashes in paths. Invalid escapes and
++// escapes that would produce a NUL byte are rejected. Returns 0 on success and
++// -1 on error (including when the decoded string does not fit in out_size).
++static int unescape_mountinfo(const char *in, size_t in_len, char *out, size_t out_size) {
++    size_t o = 0;
++    for (size_t i = 0; i < in_len; ++i) {
++        char c = in[i];
++        if (c == '\\') {
++            if (i + 3 >= in_len) {
++                return -1;
++            }
++            unsigned int value = 0;
++            for (int j = 1; j <= 3; ++j) {
++                char d = in[i + j];
++                if (d < '0' || d > '7') {
++                    return -1;
++                }
++                value = (value << 3) | (unsigned int)(d - '0');
++            }
++            if (value == 0 || value > 0377) {
++                return -1;
++            }
++            c = (char)value;
++            i += 3;
++        }
++        if (o + 1 >= out_size) {
++            return -1;
++        }
++        out[o++] = c;
++    }
++    out[o] = '\0';
++    return 0;
++}
++
+ int sg_snap_mount_source(const char *fs_type, unsigned int dev_major, unsigned int dev_minor,
+                          const char *mount_source, sg_snap_source *source, char *path,
+                          size_t path_size) {
+@@ -46,14 +137,17 @@ int sg_snap_mount_source(const char *fs_type, unsigned int dev_major, unsigned i
+     }
+ 
+     // Only EROFS supports mounting a regular file without a loop device, in
+-    // which case the mount source is the snap file.
++    // which case the mount source is the snap file. mountinfo escapes
++    // whitespace and backslashes in it ("\040" for a space), so decode them;
++    // a path this code cannot represent is rejected instead of being used.
+     if (strcmp(fs_type, "erofs") == 0 && mount_source != NULL && mount_source[0] == '/') {
+         size_t len = strcspn(mount_source, "\r\n");
+-        if (len == 0 || len >= path_size) {
++        if (len == 0 || unescape_mountinfo(mount_source, len, path, path_size) != 0) {
++            return -1;
++        }
++        if (path[0] != '/') {
+             return -1;
+         }
+-        memcpy(path, mount_source, len);
+-        path[len] = '\0';
+         *source = SG_SNAP_SOURCE_FILE;
+         return 0;
+     }
+@@ -96,7 +190,11 @@ int sg_snap_name_rev_from_path(const char *path, char *name, size_t name_size, c
+ 
+     size_t name_len = sep - 1;
+     size_t rev_len = stem_len - sep;
+-    if (name_len == 0 || name_len >= name_size || rev_len >= rev_size) {
++    if (!is_snap_name(fname, name_len) || !is_snap_revision(fname + sep, rev_len)) {
++        // not a snap name/revision, do not build paths from arbitrary text
++        return -1;
++    }
++    if (name_len >= name_size || rev_len >= rev_size) {
+         return -1;
+     }
+ 

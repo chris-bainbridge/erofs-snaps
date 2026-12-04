@@ -1,0 +1,45 @@
+From 1f74ce08250048b454d36e735023ee543ba1458b Mon Sep 17 00:00:00 2001
+From: Chris Bainbridge <chris.bainbridge@canonical.com>
+Date: Wed, 2 Dec 2026 02:45:17 +0000
+Subject: [PATCH 2/2] erofs-utils: lib: decode inline tails in the shifted
+ layout
+
+z_erofs_map_blocks_fo() picked the interlaced layout for every plain
+extent of an inode with Z_EROFS_ADVISE_INTERLACED_PCLUSTER, including
+tail-packing (MAP_META) extents.  Inline tail data is contiguous
+rather than interlaced, so the interlaced decoder read past the inline
+data with the logical cluster offset as the rotation and returned
+wrong bytes (fsck.erofs --extract and dump.erofs --cat disagreed with
+each other and with the source).
+
+The kernel fixed the same defect in the map path ("erofs: fix
+interlaced ztailpacking pclusters"); mirror it here so the userspace
+readers agree with the kernel on images built by older mkfs.erofs,
+which do emit raw inline tails on the packed inode with
+-Efragments,ztailpacking.
+
+Signed-off-by: Chris Bainbridge <chris.bainbridge@canonical.com>
+---
+ lib/zmap.c | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/lib/zmap.c b/lib/zmap.c
+index 40a376b..1a6c20a 100644
+--- a/lib/zmap.c
++++ b/lib/zmap.c
+@@ -519,7 +519,14 @@ static int z_erofs_map_blocks_fo(struct erofs_inode *vi,
+ 			err = -EFSCORRUPTED;
+ 			goto out;
+ 		}
+-		if (vi->z_advise & Z_EROFS_ADVISE_INTERLACED_PCLUSTER)
++		/*
++		 * Inline tail-packing data is always contiguous rather
++		 * than interlaced, so decode it in the shifted layout
++		 * even if the inode declares interlaced pclusters,
++		 * which only applies to block-aligned plain pclusters.
++		 */
++		if ((vi->z_advise & Z_EROFS_ADVISE_INTERLACED_PCLUSTER) &&
++		    !(map->m_flags & EROFS_MAP_META))
+ 			map->m_algorithmformat = Z_EROFS_COMPRESSION_INTERLACED;
+ 		else
+ 			map->m_algorithmformat = Z_EROFS_COMPRESSION_SHIFTED;

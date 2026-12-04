@@ -1,0 +1,115 @@
+From aab09576d924c85c2076d95f5c36cc10d338a8e5 Mon Sep 17 00:00:00 2001
+From: Chris Bainbridge <chris.bainbridge@canonical.com>
+Date: Sun, 29 Nov 2026 16:51:38 +0000
+Subject: [PATCH 17/25] snap/erofs: fall back to erofs-utils from PATH
+
+erofsCmd always preferred the tool inside the snapd (or core) snap, but
+CommandFromSystemSnap does not check that the tool exists and the snapd
+snap does not bundle erofs-utils. Running snapd from the snapd snap
+therefore failed to install any EROFS snap with a confusing error:
+
+  cannot run dump.erofs: fork/exec
+  /snap/snapd/current/usr/bin/dump.erofs: no such file or directory
+
+Check that the system snap actually provides the tool before using it
+and otherwise use the first erofs-utils found on PATH, mirroring the
+existing fallback for mksquashfs in snap/squashfs. Production will
+still need to bundle erofs-utils in the snapd snap.
+
+(cherry picked from commit 5802cd29164b26f2dbb23def2479a66d4ed9a8bd)
+(cherry picked from commit 7770a562689acfe116d17881af27b586b4ef861b)
+(cherry picked from commit a91e73b76c90ef3835d75a30d5a220bcbba1f070)
+---
+ snap/erofs/erofs.go       | 29 ++++++++++++++++++++++++-----
+ snap/erofs/erofs_test.go  | 12 ++++++++++++
+ snap/erofs/export_test.go |  7 +++++++
+ 3 files changed, 43 insertions(+), 5 deletions(-)
+ create mode 100644 snap/erofs/export_test.go
+
+diff --git a/snap/erofs/erofs.go b/snap/erofs/erofs.go
+index 520c1d593a..d84a9bba1b 100644
+--- a/snap/erofs/erofs.go
++++ b/snap/erofs/erofs.go
+@@ -41,6 +41,7 @@ import (
+ 	"syscall"
+ 	"time"
+ 
++	"github.com/snapcore/snapd/dirs"
+ 	"github.com/snapcore/snapd/osutil"
+ 	"github.com/snapcore/snapd/snap"
+ 	"github.com/snapcore/snapd/snap/internal"
+@@ -142,15 +143,33 @@ func (s *Snap) Size() (int64, error) {
+ 	return st.Size(), nil
+ }
+ 
++// systemSnapHasTool reports whether the named tool is shipped by the system
++// snap (snapd, or core) that CommandFromSystemSnap would use. That helper does
++// not check for the tool itself, so without this check a missing tool turns
++// into a confusing "fork/exec ... no such file or directory" error instead of
++// falling back to PATH.
++func systemSnapHasTool(tool string) bool {
++	for _, snapName := range []string{"snapd", "core"} {
++		p := filepath.Join(dirs.SnapMountDir, snapName, "current", "usr/bin", tool)
++		if osutil.FileExists(p) {
++			return true
++		}
++	}
++	return false
++}
++
+ // erofsCmd returns a command for one of the erofs-utils tools, preferring the
+ // copy shipped in the snapd snap like the squashfs code does for unsquashfs.
++// erofs-utils is not currently bundled in the snapd snap, so fall back to the
++// tool found on PATH in that case.
+ func erofsCmd(tool string, args ...string) *exec.Cmd {
+-	cmd, err := snapdtoolCommandFromSystemSnap("/usr/bin/" + tool)
+-	if err != nil {
+-		return exec.Command(tool, args...)
++	if systemSnapHasTool(tool) {
++		if cmd, err := snapdtoolCommandFromSystemSnap("/usr/bin/" + tool); err == nil {
++			cmd.Args = append(cmd.Args, args...)
++			return cmd
++		}
+ 	}
+-	cmd.Args = append(cmd.Args, args...)
+-	return cmd
++	return exec.Command(tool, args...)
+ }
+ 
+ // runCmd runs the command and returns stdout and stderr separately.
+diff --git a/snap/erofs/erofs_test.go b/snap/erofs/erofs_test.go
+index b320b89a20..a20b3f5640 100644
+--- a/snap/erofs/erofs_test.go
++++ b/snap/erofs/erofs_test.go
+@@ -502,6 +502,18 @@ func (s *erofsTestSuite) TestBuildUsesExcludes(c *C) {
+ 	c.Check(err, IsNil)
+ }
+ 
++func (s *erofsTestSuite) TestErofsCmdFallsBackToPath(c *C) {
++	// erofs-utils is not part of the snapd snap, so when no system snap
++	// provides the tool the one on PATH must be used.
++	dirs.SnapMountDir = c.MkDir()
++	c.Check(erofs.SystemSnapHasTool("dump.erofs"), Equals, false)
++	cmd := erofs.ErofsCmd("dump.erofs", "-s", "foo.snap")
++	p, err := exec.LookPath("dump.erofs")
++	c.Assert(err, IsNil)
++	c.Check(cmd.Path, Equals, p)
++	c.Check(cmd.Args, DeepEquals, []string{"dump.erofs", "-s", "foo.snap"})
++}
++
+ func (s *erofsTestSuite) TestBuildVariesArgsByType(c *C) {
+ 	argsFile := filepath.Join(c.MkDir(), "args")
+ 	mock := testutil.MockCommand(c, "mkfs.erofs", `#!/bin/sh
+diff --git a/snap/erofs/export_test.go b/snap/erofs/export_test.go
+new file mode 100644
+index 0000000000..af1b9a318f
+--- /dev/null
++++ b/snap/erofs/export_test.go
+@@ -0,0 +1,7 @@
++package erofs
++
++// exported for tests
++var (
++	ErofsCmd          = erofsCmd
++	SystemSnapHasTool = systemSnapHasTool
++)

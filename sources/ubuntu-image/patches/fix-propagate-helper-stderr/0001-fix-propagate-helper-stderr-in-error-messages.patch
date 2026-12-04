@@ -1,0 +1,269 @@
+From 426a5f0e4ddfd5743ee12e30ff1f1090d1ef0592 Mon Sep 17 00:00:00 2001
+From: Chris Bainbridge <chris.bainbridge@canonical.com>
+Date: Tue, 3 Nov 2026 16:56:01 +0000
+Subject: [PATCH 1/3] fix: propagate helper stderr in error messages
+
+Errors from helper subprocesses (du, dd, losetup, ubuntu-distro-info,
+snap-preseed) degraded to "exit status 1" because the child's stderr,
+captured by the exec package in (*exec.ExitError).Stderr (via
+exec.Cmd.Output()) or discarded to /dev/null (exec.Cmd.Run() with unset
+Stderr), was never included in the wrapped error message.
+
+Add a shared helper.WrapCmdError which appends the child's stderr to the
+error and use it at every call site which does not already print the
+command output. CopyBlob and the snap-preseed reset now also capture the
+child's stderr into a buffer.
+
+For instance, a failing rootfs size calculation now reports:
+
+  Error getting rootfs size: Error running command "du -s -B1 <rootfs>":
+  exit status 1: du: cannot access '<rootfs>': No such file or directory
+
+instead of:
+
+  Error getting rootfs size: exit status 1
+---
+ internal/helper/helper.go                     | 39 +++++++++-
+ internal/helper/helper_test.go                | 72 +++++++++++++++++++
+ .../statemachine/bootloader_helper_test.go    |  2 +-
+ internal/statemachine/classic_states.go       |  6 +-
+ internal/statemachine/common_test.go          |  1 +
+ internal/statemachine/distro.go               |  4 +-
+ internal/statemachine/helper.go               |  6 +-
+ 7 files changed, 120 insertions(+), 10 deletions(-)
+
+diff --git a/internal/helper/helper.go b/internal/helper/helper.go
+index a5ffeac..6f3135c 100644
+--- a/internal/helper/helper.go
++++ b/internal/helper/helper.go
+@@ -78,6 +78,36 @@ func RunScript(hookScript string) error {
+ 	return nil
+ }
+ 
++// WrapCmdError wraps an error returned by a failed subprocess with the
++// failing command line and, when available, the child's stderr. When a
++// command run with exec.Cmd.Output() fails, the exec package captures the
++// child's stderr into (*exec.ExitError).Stderr, but err.Error() only yields
++// "exit status N" which hides the child's own diagnostic message (e.g.
++// "du: cannot access '...': No such file or directory"). Callers which
++// captured the child's stderr themselves (e.g. into a bytes.Buffer) can
++// pass it as the optional stderr argument; it takes precedence over the
++// stderr captured by the exec package.
++func WrapCmdError(cmd *exec.Cmd, err error, stderr ...[]byte) error {
++	if err == nil {
++		return nil
++	}
++	var stderrBytes []byte
++	if len(stderr) > 0 && len(stderr[0]) > 0 {
++		stderrBytes = stderr[0]
++	} else {
++		var exitErr *exec.ExitError
++		if errors.As(err, &exitErr) {
++			stderrBytes = exitErr.Stderr
++		}
++	}
++	if len(bytes.TrimSpace(stderrBytes)) > 0 {
++		return fmt.Errorf("Error running command \"%s\": %s: %s",
++			cmd.String(), err.Error(), bytes.TrimSpace(stderrBytes))
++	}
++	return fmt.Errorf("Error running command \"%s\": %s",
++		cmd.String(), err.Error())
++}
++
+ // Du recurses through a directory similar to du and adds all the sizes of files together
+ func Du(path string) (quantity.Size, error) {
+ 	duCommand := *exec.Command("du", "-s", "-B1")
+@@ -85,7 +115,7 @@ func Du(path string) (quantity.Size, error) {
+ 
+ 	duBytes, err := duCommand.Output()
+ 	if err != nil {
+-		return quantity.Size(0), err
++		return quantity.Size(0), WrapCmdError(&duCommand, err)
+ 	}
+ 	sizeString := strings.Split(string(duBytes), "\t")[0]
+ 	size, err := quantity.ParseSize(sizeString)
+@@ -97,8 +127,13 @@ func CopyBlob(ddArgs []string) error {
+ 	ddCommand := *exec.Command("dd")
+ 	ddCommand.Args = append(ddCommand.Args, ddArgs...)
+ 
++	// capture the child's stderr so it can be propagated in the error
++	// message, as Run() would otherwise send it to /dev/null
++	var ddStderr bytes.Buffer
++	ddCommand.Stderr = &ddStderr
++
+ 	if err := ddCommand.Run(); err != nil {
+-		return fmt.Errorf("Command \"%s\" returned with %s", ddCommand.String(), err.Error())
++		return WrapCmdError(&ddCommand, err, ddStderr.Bytes())
+ 	}
+ 	return nil
+ }
+diff --git a/internal/helper/helper_test.go b/internal/helper/helper_test.go
+index c6c4cd2..a1e0fed 100644
+--- a/internal/helper/helper_test.go
++++ b/internal/helper/helper_test.go
+@@ -730,3 +730,75 @@ func Test_DivertExec(t *testing.T) {
+ 		})
+ 	}
+ }
++
++// TestWrapCmdError tests that WrapCmdError includes the failing command and,
++// when available, the child's stderr in the returned error message
++func TestWrapCmdError(t *testing.T) {
++	t.Parallel()
++	asserter := Asserter{T: t}
++
++	// an error that is not an *exec.ExitError has no stderr to propagate
++	err := fmt.Errorf("exec: \"not-a-binary\": executable file not found in $PATH")
++	wrapped := WrapCmdError(exec.Command("not-a-binary"), err)
++	asserter.AssertEqual(
++		"Error running command \"not-a-binary\": exec: \"not-a-binary\": executable file not found in $PATH",
++		wrapped.Error(),
++	)
++
++	// a nil error is returned as nil
++	asserter.AssertErrNil(WrapCmdError(exec.Command("true"), nil), false)
++
++	shPath, err := exec.LookPath("sh")
++	asserter.AssertErrNil(err, true)
++
++	// a command that fails without writing anything to stderr
++	cmd := exec.Command("sh", "-c", "exit 1")
++	err = cmd.Run()
++	asserter.AssertErrContains(err, "exit status 1")
++	wrapped = WrapCmdError(cmd, err)
++	asserter.AssertEqual(
++		fmt.Sprintf("Error running command \"%s -c exit 1\": exit status 1", shPath),
++		wrapped.Error(),
++	)
++
++	// a command that fails and writes diagnostics to stderr, captured by Output()
++	cmd = exec.Command("sh", "-c", "echo du: failure detail >&2; exit 1")
++	_, err = cmd.Output()
++	asserter.AssertErrContains(err, "exit status 1")
++	wrapped = WrapCmdError(cmd, err)
++	asserter.AssertEqual(
++		fmt.Sprintf("Error running command \"%s -c echo du: failure detail >&2; exit 1\": exit status 1: du: failure detail", shPath),
++		wrapped.Error(),
++	)
++
++	// explicitly captured stderr takes precedence over the captured one
++	wrapped = WrapCmdError(cmd, err, []byte("explicitly captured stderr"))
++	asserter.AssertErrContains(wrapped, "exit status 1: explicitly captured stderr")
++}
++
++// TestFailedDu tests that a failing du command propagates du's stderr in the
++// error message instead of only the exit status
++func TestFailedDu(t *testing.T) {
++	t.Parallel()
++	asserter := Asserter{T: t}
++
++	_, err := Du(filepath.Join(t.TempDir(), "does-not-exist"))
++	asserter.AssertErrContains(err, "Error running command \"")
++	asserter.AssertErrContains(err, "du -s -B1")
++	asserter.AssertErrContains(err, "exit status 1")
++	asserter.AssertErrContains(err, "du: cannot access")
++	asserter.AssertErrContains(err, "No such file or directory")
++}
++
++// TestFailedCopyBlob tests that a failing dd command propagates dd's stderr
++// in the error message instead of only the exit status
++func TestFailedCopyBlob(t *testing.T) {
++	t.Parallel()
++	asserter := Asserter{T: t}
++
++	err := CopyBlob([]string{"if=/does/not/exist", "of=/dev/null"})
++	asserter.AssertErrContains(err, "Error running command \"")
++	asserter.AssertErrContains(err, "dd if=/does/not/exist of=/dev/null")
++	asserter.AssertErrContains(err, "exit status 1")
++	asserter.AssertErrContains(err, "dd: failed to open '/does/not/exist': No such file or directory")
++}
+diff --git a/internal/statemachine/bootloader_helper_test.go b/internal/statemachine/bootloader_helper_test.go
+index bb6673e..9d29051 100644
+--- a/internal/statemachine/bootloader_helper_test.go
++++ b/internal/statemachine/bootloader_helper_test.go
+@@ -420,7 +420,7 @@ func TestStateMachine_setupGrub_failed(t *testing.T) {
+ 		execCommand = exec.Command
+ 	})
+ 	err = stateMachine.setupGrub("", 0, 0, true, stateMachine.ImageDef.Architecture)
+-	asserter.AssertErrContains(err, "Error running losetup command")
++	asserter.AssertErrContains(err, "losetup")
+ 
+ 	// now test a command failure that isn't losetup
+ 	testCaseName = "TestFailedUpdateGrubOther"
+diff --git a/internal/statemachine/classic_states.go b/internal/statemachine/classic_states.go
+index 0c57e8a..9bf1ea1 100644
+--- a/internal/statemachine/classic_states.go
++++ b/internal/statemachine/classic_states.go
+@@ -2,6 +2,7 @@ package statemachine
+ 
+ import (
+ 	"bufio"
++	"bytes"
+ 	"context"
+ 	"fmt"
+ 	"io"
+@@ -912,9 +913,12 @@ func resetPreseeding(imageOpts *image.Options, chroot string, debug, verbose boo
+ 	// We need to use the snap-preseed binary for the reset as well, as using
+ 	// preseed.ClassicReset() might leave us in a chroot jail
+ 	cmd := execCommand("/usr/lib/snapd/snap-preseed", "--reset", chroot)
++	var snapPreseedStderr bytes.Buffer
++	cmd.Stderr = &snapPreseedStderr
+ 	err = cmd.Run()
+ 	if err != nil {
+-		return fmt.Errorf("Error resetting preseeding in the chroot. Error is \"%s\"", err.Error())
++		return fmt.Errorf("Error resetting preseeding in the chroot: %s",
++			helper.WrapCmdError(cmd, err, snapPreseedStderr.Bytes()))
+ 	}
+ 
+ 	return nil
+diff --git a/internal/statemachine/common_test.go b/internal/statemachine/common_test.go
+index a848cc0..f69e49a 100644
+--- a/internal/statemachine/common_test.go
++++ b/internal/statemachine/common_test.go
+@@ -339,6 +339,7 @@ func TestFailedCalculateRootfsSize(t *testing.T) {
+ 
+ 	err := stateMachine.calculateRootfsSize()
+ 	asserter.AssertErrContains(err, "Error getting rootfs size")
++	asserter.AssertErrContains(err, "du: cannot access")
+ 
+ 	// now set a value of --image-size that is too small to hold the rootfs
+ 	stateMachine.commonFlags.Size = "1M"
+diff --git a/internal/statemachine/distro.go b/internal/statemachine/distro.go
+index 6f7819f..0ad469f 100644
+--- a/internal/statemachine/distro.go
++++ b/internal/statemachine/distro.go
+@@ -5,6 +5,8 @@ import (
+ 	"os/exec"
+ 	"slices"
+ 	"strings"
++
++	"github.com/canonical/ubuntu-image/internal/helper"
+ )
+ 
+ // isSeriesEqualOrOlder returns true if a is equal to or older than b
+@@ -16,7 +18,7 @@ func isSeriesEqualOrOlder(a, b string) (bool, error) {
+ 	cmd := exec.Command("ubuntu-distro-info", "--all")
+ 	outputBytes, err := cmd.Output()
+ 	if err != nil {
+-		return true, fmt.Errorf("unable to get distro info: %w", err)
++		return true, helper.WrapCmdError(cmd, err)
+ 	}
+ 	seriesList := strings.Split(string(outputBytes), "\n")
+ 
+diff --git a/internal/statemachine/helper.go b/internal/statemachine/helper.go
+index 24e4780..b01edae 100644
+--- a/internal/statemachine/helper.go
++++ b/internal/statemachine/helper.go
+@@ -862,11 +862,7 @@ func associateLoopDevice(path string, sectorSize quantity.Size) (string, *exec.C
+ 	var losetupOutput []byte
+ 	losetupOutput, err := losetupCmd.Output()
+ 	if err != nil {
+-		err = fmt.Errorf("Error running losetup command \"%s\". Error is %s",
+-			losetupCmd.String(),
+-			err.Error(),
+-		)
+-		return "", nil, err
++		return "", nil, helper.WrapCmdError(losetupCmd, err)
+ 	}
+ 
+ 	loopUsed := strings.TrimSpace(string(losetupOutput))

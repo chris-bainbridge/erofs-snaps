@@ -1,0 +1,330 @@
+From 200bb23d2bf37e927336c7a9abce0a5b92ddef81 Mon Sep 17 00:00:00 2001
+From: Chris Bainbridge <chris.bainbridge@canonical.com>
+Date: Sun, 29 Nov 2026 16:10:06 +0000
+Subject: [PATCH 07/25] systemd: support EROFS container mounts
+
+Teach fsMountOptions and HostFsTypeAndMountOptions about the erofs
+filesystem type: EROFS snaps get the same options as squashfs ones
+(nodev, ro and the desktop hint options) and the SELinux mount context,
+which is needed because the images carry no xattrs.
+
+Inside containers, where the kernel refuses to mount the image, use
+fuse.erofsfuse when the squashfs fuse probe says fuse is required and
+erofsfuse is installed; erofs-utils ships it separately from
+squashfuse.
+
+Also fix the preseed emulation to append the standard options of the
+container type being mounted instead of always the squashfs ones.
+Squashfs output is unchanged.
+
+(cherry picked from commit 319e16b47e0b5ad0795b048c1cf0d953f070cb52)
+(cherry picked from commit 47e59e254c9d5d2414fb1055015016a9dae6c941)
+(cherry picked from commit 657bfb5a678c470675b4fd83c6b673c5f54cf8d7)
+---
+ systemd/emulation.go    |   3 +-
+ systemd/systemd.go      |  49 ++++++++++-
+ systemd/systemd_test.go | 175 ++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 222 insertions(+), 5 deletions(-)
+
+diff --git a/systemd/emulation.go b/systemd/emulation.go
+index 8cca107e51..55cf5f82a3 100644
+--- a/systemd/emulation.go
++++ b/systemd/emulation.go
+@@ -31,7 +31,6 @@ import (
+ 	"github.com/snapcore/snapd/dirs"
+ 	"github.com/snapcore/snapd/gadget/quantity"
+ 	"github.com/snapcore/snapd/osutil"
+-	"github.com/snapcore/snapd/osutil/squashfs"
+ )
+ 
+ type emulation struct {
+@@ -131,7 +130,7 @@ func (s *emulation) ConfigureMountUnitOptions(o *MountUnitOptions, fstype string
+ 	// a host different to where this is running (the one used while
+ 	// creating the preseeding tarball). Here we assume that the final
+ 	// target is not a container.
+-	o.Options = append(fsMountOptions(fstype), squashfs.StandardOptions()...)
++	o.Options = append(fsMountOptions(fstype), fsTypeStandardOptions(fstype)...)
+ 
+ 	return nil
+ }
+diff --git a/systemd/systemd.go b/systemd/systemd.go
+index 0f5b2ebeed..d93b35f612 100644
+--- a/systemd/systemd.go
++++ b/systemd/systemd.go
+@@ -1525,7 +1525,10 @@ func EnsureMountUnitFileContent(u *MountUnitOptions) (mountUnitName string, modi
+ 
+ func fsMountOptions(fstype string) []string {
+ 	options := []string{"nodev"}
+-	if fstype == "squashfs" {
++	// Both squashfs and EROFS images built for snaps carry no xattrs, so
++	// the files in them would be unlabeled and access would be denied
++	// under SELinux; label the whole mount instead.
++	if fstype == "squashfs" || fstype == "erofs" {
+ 		if selinux.ProbedLevel() != selinux.Unsupported {
+ 			if mountCtx := selinux.SnapMountContext(); mountCtx != "" {
+ 				options = append(options, "context="+mountCtx)
+@@ -1535,16 +1538,56 @@ func fsMountOptions(fstype string) []string {
+ 	return options
+ }
+ 
++// erofsStandardOptions returns the base mount options for EROFS snaps. They
++// are the same as the squashfs ones: the image is always mounted read-only,
++// and the x- options keep desktop volume managers from displaying it.
++func erofsStandardOptions() []string {
++	return []string{"ro", "x-gdu.hide", "x-gvfs-hide"}
++}
++
++// erofsFsType returns what fstype and mount options to use for EROFS mounts.
++// EROFS is a kernel filesystem, but inside some containers the kernel refuses
++// to mount the image, in which case erofsfuse is used instead. Whether fuse is
++// needed is a property of the environment rather than of the image format, so
++// the squashfs probe is reused; erofsfuse is however packaged separately from
++// squashfuse/snapfuse and must be installed on its own.
++func erofsFsType() (fstype string, options []string) {
++	fstype = "erofs"
++	options = erofsStandardOptions()
++	if squashfs.NeedsFuse() && osutil.ExecutableExists("erofsfuse") {
++		fstype = "fuse.erofsfuse"
++		options = append(options, "allow_other")
++	}
++	return fstype, options
++}
++
++// fsTypeStandardOptions returns the standard mount options for a snap
++// container of the given filesystem type, or nil if the type has none.
++func fsTypeStandardOptions(fstype string) []string {
++	switch fstype {
++	case "squashfs":
++		return squashfs.StandardOptions()
++	case "erofs":
++		return erofsStandardOptions()
++	}
++	return nil
++}
++
+ // HostFsTypeAndMountOptions returns filesystem type and options to actually
+ // mount the given fstype at runtime, i.e. it determines if fuse should be used
+-// for squashfs.
++// for squashfs or EROFS.
+ func HostFsTypeAndMountOptions(fstype string) (hostFsType string, options []string) {
+ 	options = fsMountOptions(fstype)
+ 	hostFsType = fstype
+-	if fstype == "squashfs" {
++	switch fstype {
++	case "squashfs":
+ 		newFsType, newOptions := squashfsFsType()
+ 		options = append(options, newOptions...)
+ 		hostFsType = newFsType
++	case "erofs":
++		newFsType, newOptions := erofsFsType()
++		options = append(options, newOptions...)
++		hostFsType = newFsType
+ 	}
+ 	return hostFsType, options
+ }
+diff --git a/systemd/systemd_test.go b/systemd/systemd_test.go
+index 8bca179462..0a6b194204 100644
+--- a/systemd/systemd_test.go
++++ b/systemd/systemd_test.go
+@@ -1213,12 +1213,121 @@ WantedBy=multi-user.target
+ 	})
+ }
+ 
++func (s *SystemdTestSuite) TestAddMountUnitErofs(c *C) {
++	rootDir := dirs.GlobalRootDir
++
++	restore := squashfs.MockNeedsFuse(false)
++	defer restore()
++
++	mockSnapPath := filepath.Join(c.MkDir(), "/var/lib/snappy/snaps/foo_1.0.snap")
++	makeMockFile(c, mockSnapPath)
++
++	mountOptions := &systemd.MountUnitOptions{
++		Lifetime:                 systemd.Persistent,
++		Description:              "Mount unit for foo, revision 42",
++		What:                     mockSnapPath,
++		Where:                    "/snap/snapname/123",
++		PreventRestartIfModified: true,
++	}
++
++	sysd := NewUnderRoot(rootDir, SystemMode, nil)
++
++	err := sysd.ConfigureMountUnitOptions(mountOptions, "erofs", false)
++	c.Assert(err, IsNil)
++
++	mountUnitName, err := sysd.EnsureMountUnitFile(mountOptions)
++	c.Assert(err, IsNil)
++	defer os.Remove(mountUnitName)
++
++	c.Assert(filepath.Join(dirs.SnapServicesDir, mountUnitName), testutil.FileEquals, fmt.Sprintf(`
++[Unit]
++Description=Mount unit for foo, revision 42
++After=snapd.mounts-pre.target
++Before=snapd.mounts.target
++
++[Mount]
++What=%s
++Where=/snap/snapname/123
++Type=erofs
++Options=nodev,ro,x-gdu.hide,x-gvfs-hide
++LazyUnmount=yes
++
++[Install]
++WantedBy=snapd.mounts.target
++WantedBy=multi-user.target
++`[1:], mockSnapPath))
++
++	c.Assert(s.argses, DeepEquals, [][]string{
++		{"daemon-reload"},
++		{"--root", rootDir, "enable", "snap-snapname-123.mount"},
++		{"restart", "snap-snapname-123.mount"},
++	})
++}
++
++func (s *SystemdTestSuite) TestAddMountUnitErofsSELinux(c *C) {
++	restore := selinux.MockIsEnabled(func() (bool, error) { return true, nil })
++	defer restore()
++	restore = selinux.MockIsEnforcing(func() (bool, error) { return true, nil })
++	defer restore()
++	restore = squashfs.MockNeedsFuse(false)
++	defer restore()
++
++	mockSnapPath := filepath.Join(c.MkDir(), "/var/lib/snappy/snaps/foo_1.0.snap")
++	makeMockFile(c, mockSnapPath)
++
++	mountOptions := &systemd.MountUnitOptions{
++		Lifetime:                 systemd.Persistent,
++		Description:              "Mount unit for foo, revision 42",
++		What:                     mockSnapPath,
++		Where:                    "/snap/snapname/123",
++		PreventRestartIfModified: true,
++	}
++
++	sysd := New(SystemMode, nil)
++
++	err := sysd.ConfigureMountUnitOptions(mountOptions, "erofs", false)
++	c.Assert(err, IsNil)
++	c.Check(mountOptions.Fstype, Equals, "erofs")
++	c.Check(mountOptions.Options, DeepEquals, []string{"nodev", "context=system_u:object_r:snappy_snap_t:s0", "ro", "x-gdu.hide", "x-gvfs-hide"})
++}
++
++func (s *SystemdTestSuite) TestFuseErofsInContainer(c *C) {
++	if !osutil.FileExists("/dev/fuse") {
++		c.Skip("No /dev/fuse on the system")
++	}
++
++	systemdCmd := testutil.MockCommand(c, "systemd-detect-virt", `
++echo lxc
++exit 0
++	`)
++	defer systemdCmd.Restore()
++
++	erofsfuseCmd := testutil.MockCommand(c, "erofsfuse", `
++exit 0
++	`)
++	defer erofsfuseCmd.Restore()
++
++	hostFsType, options := systemd.HostFsTypeAndMountOptions("erofs")
++	c.Check(hostFsType, Equals, "fuse.erofsfuse")
++	c.Check(options, DeepEquals, []string{"nodev", "ro", "x-gdu.hide", "x-gvfs-hide", "allow_other"})
++
++	// Without erofsfuse there is no fuse fallback for EROFS.
++	erofsfuseCmd.Restore()
++	hostFsType, options = systemd.HostFsTypeAndMountOptions("erofs")
++	c.Check(hostFsType, Equals, "erofs")
++	c.Check(options, DeepEquals, []string{"nodev", "ro", "x-gdu.hide", "x-gvfs-hide"})
++}
++
+ func (s *SystemdTestSuite) TestConfigureMountUnitOptions(c *C) {
+ 	sysd := NewUnderRoot(dirs.GlobalRootDir, SystemMode, nil)
+ 
+ 	restore := MockSquashFsType(func() (string, []string) { return "squashfs.foo", []string{"foo", "bar", "baz"} })
+ 	defer restore()
+ 
++	// the EROFS fuse fallback is not under test here
++	restore = squashfs.MockNeedsFuse(false)
++	defer restore()
++
+ 	mockSnapPath := filepath.Join(c.MkDir(), "/var/lib/snappy/snaps/foo_1.0.snap")
+ 	makeMockFile(c, mockSnapPath)
+ 
+@@ -1288,6 +1397,36 @@ func (s *SystemdTestSuite) TestConfigureMountUnitOptions(c *C) {
+ 				Options: []string{"nodev", "bind"},
+ 			},
+ 		},
++		{
++			testOpts: systemd.MountUnitOptions{
++				Lifetime:                 systemd.Persistent,
++				Description:              "Mount unit for foo, revision 42",
++				What:                     mockSnapPath,
++				Where:                    "/snap/snapname/123",
++				PreventRestartIfModified: true,
++				EnsureStartIfUnchanged:   true,
++				Origin:                   "origin",
++				RootDir:                  "/root/dir",
++				MountUnitType:            RegularMountUnit,
++			},
++			fstype:             "erofs",
++			startBeforeDrivers: true,
++			expectedOpts: systemd.MountUnitOptions{
++				Lifetime:                 systemd.Persistent,
++				Description:              "Mount unit for foo, revision 42",
++				What:                     mockSnapPath,
++				Where:                    "/snap/snapname/123",
++				PreventRestartIfModified: true,
++				EnsureStartIfUnchanged:   true,
++				Origin:                   "origin",
++				RootDir:                  "/root/dir",
++				// overridden by fstype="erofs"
++				Fstype:  "erofs",
++				Options: []string{"nodev", "ro", "x-gdu.hide", "x-gvfs-hide"},
++				// overridden by startBeforeDrivers=true
++				MountUnitType: BeforeDriversLoadMountUnit,
++			},
++		},
+ 		{
+ 			testOpts: systemd.MountUnitOptions{
+ 				Lifetime:                 systemd.Persistent,
+@@ -2325,6 +2464,42 @@ func (s *SystemdTestSuite) TestPreseedModeAddMountUnit(c *C) {
+ 	c.Check(filepath.Join(dirs.SnapServicesDir, mountUnitName), testutil.FileEquals, fmt.Sprintf(unitTemplate[1:], mockSnapPath, "squashfs", "nodev,ro,x-gdu.hide,x-gvfs-hide"))
+ }
+ 
++func (s *SystemdTestSuite) TestPreseedModeAddMountUnitErofs(c *C) {
++	sysd := NewEmulationMode(dirs.GlobalRootDir)
++
++	restore := squashfs.MockNeedsFuse(false)
++	defer restore()
++
++	restore = osutil.MockMountInfo("")
++	defer restore()
++
++	mockMountCmd := testutil.MockCommand(c, "mount", "")
++	defer mockMountCmd.Restore()
++
++	mockSnapPath := filepath.Join(c.MkDir(), "/var/lib/snappy/snaps/foo_1.0.snap")
++	makeMockFile(c, mockSnapPath)
++
++	mountOptions := &systemd.MountUnitOptions{
++		Lifetime:                 systemd.Persistent,
++		Description:              "Mount unit for foo, revision 42",
++		What:                     mockSnapPath,
++		Where:                    "/snap/snapname/123",
++		PreventRestartIfModified: true,
++	}
++
++	err := sysd.ConfigureMountUnitOptions(mountOptions, "erofs", false)
++	c.Assert(err, IsNil)
++
++	mountUnitName, err := sysd.EnsureMountUnitFile(mountOptions)
++	c.Assert(err, IsNil)
++	defer os.Remove(mountUnitName)
++
++	c.Check(s.argses, DeepEquals, [][]string{{"--root", dirs.GlobalRootDir, "enable", "snap-snapname-123.mount"}})
++	// the erofs standard options are used for the emulated mount as well
++	c.Check(mockMountCmd.Calls()[0], DeepEquals, []string{"mount", "-t", "erofs", mockSnapPath, "/snap/snapname/123", "-o", "nodev,ro,x-gdu.hide,x-gvfs-hide"})
++	c.Check(filepath.Join(dirs.SnapServicesDir, mountUnitName), testutil.FileEquals, fmt.Sprintf(unitTemplate[1:], mockSnapPath, "erofs", "nodev,ro,x-gdu.hide,x-gvfs-hide"))
++}
++
+ func (s *SystemdTestSuite) TestPreseedModeAddMountUnitUnchanged(c *C) {
+ 	sysd := NewEmulationMode(dirs.GlobalRootDir)
+ 

@@ -1,0 +1,123 @@
+From 40b7f2b761afd203d3affdaa5b705fb83d28b639 Mon Sep 17 00:00:00 2001
+From: Chris Bainbridge <chris.bainbridge@canonical.com>
+Date: Sun, 29 Nov 2026 16:13:58 +0000
+Subject: [PATCH 09/27] gadget/install: detect the kernel snap container type
+
+The mount unit written into the drivers tree for the kernel snap and its
+kernel-modules components was always Type=squashfs. Detect the format of
+the container with snapfile.MountFsType so EROFS snaps are mounted as
+erofs.
+
+When the blob cannot be read from the install environment the historical
+squashfs type is kept.
+
+(cherry picked from commit 1cde9147b3b0daa7e27811a0b7cf6ff61f3678f4)
+---
+ gadget/install/content.go      | 16 +++++++++++---
+ gadget/install/content_test.go | 40 ++++++++++++++++++++++++++++++++++
+ gadget/install/export_test.go  |  2 ++
+ 3 files changed, 55 insertions(+), 3 deletions(-)
+
+diff --git a/gadget/install/content.go b/gadget/install/content.go
+index 764caa397b..a7e27df9c8 100644
+--- a/gadget/install/content.go
++++ b/gadget/install/content.go
+@@ -35,6 +35,7 @@ import (
+ 	"github.com/snapcore/snapd/logger"
+ 	"github.com/snapcore/snapd/osutil/mkfs"
+ 	"github.com/snapcore/snapd/snap"
++	"github.com/snapcore/snapd/snap/snapfile"
+ 	"github.com/snapcore/snapd/sysconfig"
+ 	"github.com/snapcore/snapd/systemd"
+ )
+@@ -205,14 +206,23 @@ func writeFilesystemContent(laidOut *gadget.LaidOutStructure, kSnapInfo *KernelS
+ func writeContainerMountUnit(destRoot string, cpi snap.ContainerPlaceInfo) error {
+ 	// Create mount unit to make the kernel snap content available from
+ 	// the drivers tree.
+-	squashfsPath := dirs.StripRootDir(cpi.MountFile())
++	containerPath := dirs.StripRootDir(cpi.MountFile())
+ 	whereDir := dirs.StripRootDir(cpi.MountDir())
+ 
+-	hostFsType, options := systemd.HostFsTypeAndMountOptions("squashfs")
++	// the mount unit must declare the type of the container, which can be
++	// squashfs or erofs. The blob may not be readable from here (for
++	// instance when the target root is not the one holding it); fall back
++	// to the type used before EROFS support in that case.
++	fstype, err := snapfile.MountFsType(cpi.MountFile())
++	if err != nil {
++		logger.Debugf("cannot determine container format of %q, assuming squashfs: %v", cpi.MountFile(), err)
++		fstype = "squashfs"
++	}
++	hostFsType, options := systemd.HostFsTypeAndMountOptions(fstype)
+ 	mountOptions := &systemd.MountUnitOptions{
+ 		Lifetime:                 systemd.Persistent,
+ 		Description:              cpi.MountDescription(),
+-		What:                     squashfsPath,
++		What:                     containerPath,
+ 		Where:                    whereDir,
+ 		Fstype:                   hostFsType,
+ 		Options:                  options,
+diff --git a/gadget/install/content_test.go b/gadget/install/content_test.go
+index 1cefbf128d..9215e0ac24 100644
+--- a/gadget/install/content_test.go
++++ b/gadget/install/content_test.go
+@@ -540,6 +540,46 @@ func (s *contentTestSuite) TestWriteFilesystemContentDriversTreeIdempotent(c *C)
+ 	}
+ }
+ 
++func (s *contentTestSuite) TestWriteContainerMountUnitErofs(c *C) {
++	restore := osutil.MockMountInfo("")
++	defer restore()
++
++	cpi := snap.MinimalSnapContainerPlaceInfo("pc-kernel", snap.R(111))
++
++	// a fake EROFS header is enough, only the container type is detected
++	blob := cpi.MountFile()
++	c.Assert(os.MkdirAll(filepath.Dir(blob), 0755), IsNil)
++	content := make([]byte, 1024+4)
++	copy(content[1024:], []byte{0xe2, 0xe1, 0xf5, 0xe0})
++	c.Assert(os.WriteFile(blob, content, 0644), IsNil)
++
++	destRoot := c.MkDir()
++	c.Assert(install.WriteContainerMountUnit(destRoot, cpi), IsNil)
++
++	whereDir := dirs.StripRootDir(cpi.MountDir())
++	unitFileName := systemd.EscapeUnitNamePath(whereDir) + ".mount"
++	c.Check(filepath.Join(destRoot, "etc/systemd/system", unitFileName),
++		testutil.FileEquals, fmt.Sprintf(
++			`[Unit]
++Description=%s
++After=snapd.mounts-pre.target
++Before=snapd.mounts.target
++Before=systemd-udevd.service systemd-modules-load.service
++Before=usr-lib-modules.mount usr-lib-firmware.mount
++
++[Mount]
++What=%s
++Where=%s
++Type=erofs
++Options=nodev,ro,x-gdu.hide,x-gvfs-hide
++LazyUnmount=yes
++
++[Install]
++WantedBy=snapd.mounts.target
++WantedBy=multi-user.target
++`, cpi.MountDescription(), dirs.StripRootDir(cpi.MountFile()), whereDir))
++}
++
+ func (s *contentTestSuite) TestWriteFilesystemContentUnmountErrHandling(c *C) {
+ 	dirs.SetRootDir(c.MkDir())
+ 	defer dirs.SetRootDir(dirs.GlobalRootDir)
+diff --git a/gadget/install/export_test.go b/gadget/install/export_test.go
+index d703424c6f..363ccf47d0 100644
+--- a/gadget/install/export_test.go
++++ b/gadget/install/export_test.go
+@@ -36,6 +36,8 @@ var (
+ 	WriteFilesystemContent = writeFilesystemContent
+ 	MountFilesystem        = mountFilesystem
+ 
++	WriteContainerMountUnit = writeContainerMountUnit
++
+ 	BuildPartitionList      = buildPartitionList
+ 	RemoveCreatedPartitions = removeCreatedPartitions
+ 	EnsureNodesExist        = ensureNodesExist

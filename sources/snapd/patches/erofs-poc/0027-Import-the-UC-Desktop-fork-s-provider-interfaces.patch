@@ -1,0 +1,2868 @@
+From 0d7222bbcd309214ceecdb30723364f93dcf4d66 Mon Sep 17 00:00:00 2001
+From: Chris Bainbridge <chris.bainbridge@canonical.com>
+Date: Tue, 1 Dec 2026 04:49:33 +0000
+Subject: [PATCH 27/27] Import the UC Desktop fork's provider interfaces
+
+The UC Desktop image's snaps plug provider interfaces that upstream
+snapd does not define (accountsservice, gdm, session-environment-broker,
+bolt, fprintd, geoclue, fuse-device, gdm-session-control, ...).  With
+them unknown, snapd drops the plug, so the provider snap's generated
+profile has no matching D-Bus receive rule and the client is denied at
+the bus.  On the EROFS image this surfaced as gdm3 (label "gdm",
+shipped in the base) being denied org.freedesktop.Accounts.
+ListCachedUsers by the seeded accountsservice snap, which makes
+gdm.service fail and no session start -- a regression against the V0
+image whose fork-based snapd defines them.
+
+Import the builtin interface files from ubuntu-core-desktop-snapd.
+systemd_user_control.go is left out: it uses the fork's
+apparmor.Specification.AddSnippetForTag, which master does not have, so
+that interface stays unknown (the session snap's plug for it is dropped
+exactly as before).  This is a PoC port for the EROFS experiment, not a
+rebase: the proper fix is to base the EROFS work on the UC Desktop
+snapd fork.
+---
+ interfaces/builtin/accessibility_provider.go  | 816 ++++++++++++++++++
+ interfaces/builtin/accountsservice.go         | 384 +++++++++
+ interfaces/builtin/bolt.go                    | 349 ++++++++
+ interfaces/builtin/fprintd.go                 | 332 +++++++
+ interfaces/builtin/fuse_device.go             |  99 +++
+ interfaces/builtin/gdm.go                     |  80 ++
+ interfaces/builtin/gdm_session_control.go     |  52 ++
+ interfaces/builtin/geoclue.go                 | 368 ++++++++
+ interfaces/builtin/kde_kauth.go               |  68 ++
+ interfaces/builtin/pam_unix_chkpwd.go         | 106 +++
+ .../builtin/session_environment_broker.go     | 100 +++
+ 11 files changed, 2754 insertions(+)
+ create mode 100644 interfaces/builtin/accessibility_provider.go
+ create mode 100644 interfaces/builtin/accountsservice.go
+ create mode 100644 interfaces/builtin/bolt.go
+ create mode 100644 interfaces/builtin/fprintd.go
+ create mode 100644 interfaces/builtin/fuse_device.go
+ create mode 100644 interfaces/builtin/gdm.go
+ create mode 100644 interfaces/builtin/gdm_session_control.go
+ create mode 100644 interfaces/builtin/geoclue.go
+ create mode 100644 interfaces/builtin/kde_kauth.go
+ create mode 100644 interfaces/builtin/pam_unix_chkpwd.go
+ create mode 100644 interfaces/builtin/session_environment_broker.go
+
+diff --git a/interfaces/builtin/accessibility_provider.go b/interfaces/builtin/accessibility_provider.go
+new file mode 100644
+index 0000000000..77647576cd
+--- /dev/null
++++ b/interfaces/builtin/accessibility_provider.go
+@@ -0,0 +1,816 @@
++// -*- Mode: Go; indent-tabs-mode: t -*-
++
++/*
++ * Copyright (C) 2026 Canonical Ltd
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 3 as
++ * published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ *
++ */
++
++package builtin
++
++import (
++	"github.com/snapcore/snapd/interfaces"
++	"github.com/snapcore/snapd/interfaces/apparmor"
++	"github.com/snapcore/snapd/interfaces/seccomp"
++	"github.com/snapcore/snapd/snap"
++)
++
++// The accessibility-provider interface supports running the session
++// accessibility provider (org.a11y.Bus, the AT-SPI bus and registry) as
++// a strictly-confined provider snap (ubuntu-desktop-a11y). It follows
++// the fprintd/accountsservice/bolt/geoclue provider-snap pattern: the
++// plain dbus slot supplies activation and name ownership of org.a11y.Bus
++// on the session bus, this interface supplies everything the provider's
++// own daemon needs on top of that.
++//
++// The slot side carries, in the CONNECTED-slot snippet, the libapparmor
++// kernel-query capability (the provider's private accessibility
++// dbus-daemon mediates its own bus, which requires the daemon to answer
++// label queries through libapparmor: aa_is_enabled() resolves securityfs
++// with setmntent("/proc/mounts") (aa_find_mountpoint), and
++// aa_query_label() opens /sys/kernel/security/apparmor/.access O_RDWR to
++// submit a query and read the answer — without these dbus'
++// bus_apparmor_pre_init() fail-opens: the daemon behaves as if AppArmor
++// was not present and mediates nothing), the LSM
++// self-attribute syscall (aa_getcon for the daemon's own label), the
++// conventional socket path, and the provider-side accessibility-bus
++// contract. The same two-rule query shape is what the
++// thumbnailer-service interface ships for its aa_query_label use.
++//
++// Privilege placement: NOTHING is granted by the permanent
++// slot snippet. Installation of the slot is denied by the base
++// declaration unless a snap-declaration explicitly allows it (the
++// snapd-control/kernel-module-control/custom-device posture: the
++// capability is super-privileged — the .access query discloses the
++// AppArmor policy of all processes); --dangerous local installs still
++// pass snapd's minimal candidate check (interfaces/policy/policy.go
++// checks only snap-type constraints of allow-installation for
++// --dangerous candidates and ignores deny rules), so local testing is
++// not affected. Every grant rides a CONNECTION: a slot with no
++// connected plug contributes no rules at all. On Ubuntu Core Desktop
++// the gadget wiring connects the provider snap's reader plug
++// same-snap, which is what keeps the provider daemon's privileges in
++// place (and makes them disappear on disconnect — the consent model).
++//
++// The plug side carries the reader role (see the comment above
++// accessibilityProviderConnectedPlugAppArmor): the complete
++// screen-reader send-set on the private bus (the role is the one
++// statement of what a reader may send; desktop-legacy keeps its
++// client surface for non-reader flows). The base declaration gates the
++// plug to installation + manual connection (never auto); the a11y
++// snap's orca app holds it as a same-snap connection.
++const accessibilityProviderSummary = `allows operating as the accessibility (AT-SPI) bus provider`
++
++const accessibilityProviderBaseDeclarationPlugs = `
++  accessibility-provider:
++    allow-installation: false
++    deny-auto-connection: true
++`
++
++const accessibilityProviderBaseDeclarationSlots = `
++  accessibility-provider:
++    allow-installation: false
++    deny-auto-connection: true
++`
++
++// The plug side is the READER role: what a screen reader must be able
++// to SEND on the private bus, defined once from at-spi2-core's
++// interface XML (xml/*.xml, 2.60.x) rather than
++// chased denial-by-denial. The member lists below are the complete
++// 2.60 interface surfaces a reader drives: the app-tree interfaces
++// (Text, EditableText, Action, Component, Selection, Hypertext/
++// Hyperlink, Document, Table, TableCell, Cache) toward application
++// peers, the connection-root Peer.Ping liveness probe of those peers
++// (the post-login handshake member), and the registry-side
++// interfaces (Registry event
++// registration, the DeviceEventController key/mouse listener and
++// synthetic-event surface) toward the registry, which runs inside the
++// provider. Value has no methods in the XML (properties only): reads
++// ride the client's Properties Get{,All} grant and SetCurrentValue is
++// the Properties.Set rule below. The review's "RegisterDeviceEvent-
++// Listener"/"NotifyKeys" DEC members do not exist in 2.60: device
++// events register through Registry.RegisterEvent (mouse:* types), and
++// the DEC surface is the seven methods in its XML. The tree-read
++// sends (Accessible Get*, Properties Get{,All}, Collection
++// GetMatches, Application GetApplicationBusAddress) complete the role:
++// a reader holding this plug needs no other grant to walk
++// and drive an application tree. desktop-legacy keeps the client
++// surface non-reader flows need (handshake, registration, event
++// broadcasts); the tree-read sends live here only — the narrowed
++// desktop-legacy CLIENT RECEIVE enforces the isolation line: a
++// non-reader peer cannot walk another snap's tree.
++//
++// Peer discipline: every app-tree rule keeps the
++// exact peer alternation of the reader sends desktop-legacy already
++// carries ({snap.*,unconfined}); every registry rule keeps
++// desktop-legacy's pinned registry peer
++// (name=org.a11y.atspi.Registry, label="{snap.ubuntu-desktop-a11y.*,
++// unconfined}"). No rule is unnamed, no new peer class is introduced.
++const accessibilityProviderConnectedPlugAppArmor = `
++# Description: Can act as the accessibility (AT-SPI) screen reader
++# toward the provider's private bus: read and drive application trees,
++# register event/keystroke listeners and synthesise input via the
++# registry's device-event controller.
++
++# --- application-tree sends (three object-path shapes, mirroring the
++# reader Get* sends desktop-legacy already carries: the registration
++# root, the classic numeric layout and the GTK4 context paths).
++# Peers are the application peers (the join-surface clients), the same
++# alternation every existing reader read uses.
++#
++# org.a11y.atspi.Text: content reads, attribute runs, extents, the
++# caret and selection control (SetCaretOffset is orca's caret
++# navigation; the Add/Remove/SetSelection members are text selection).
++dbus (send)
++    bus=accessibility
++    path="/org/a11y/atspi/accessible/root"
++    interface="org.a11y.atspi.Text"
++    member="Get*"
++    peer=(label="{snap.*,unconfined}"),
++dbus (send)
++    bus=accessibility
++    path="/org/a11y/atspi/accessible/root"
++    interface="org.a11y.atspi.Text"
++    member="{SetCaretOffset,AddSelection,RemoveSelection,SetSelection,ScrollSubstringTo,ScrollSubstringToPoint}"
++    peer=(label="{snap.*,unconfined}"),
++dbus (send)
++    bus=accessibility
++    path="/org/a11y/atspi/accessible/[0-9]*"
++    interface="org.a11y.atspi.Text"
++    member="Get*"
++    peer=(label="{snap.*,unconfined}"),
++dbus (send)
++    bus=accessibility
++    path="/org/a11y/atspi/accessible/[0-9]*"
++    interface="org.a11y.atspi.Text"
++    member="{SetCaretOffset,AddSelection,RemoveSelection,SetSelection,ScrollSubstringTo,ScrollSubstringToPoint}"
++    peer=(label="{snap.*,unconfined}"),
++dbus (send)
++    bus=accessibility
++    path="/**/a11y/*"
++    interface="org.a11y.atspi.Text"
++    member="Get*"
++    peer=(label="{snap.*,unconfined}"),
++dbus (send)
++    bus=accessibility
++    path="/**/a11y/*"
++    interface="org.a11y.atspi.Text"
++    member="{SetCaretOffset,AddSelection,RemoveSelection,SetSelection,ScrollSubstringTo,ScrollSubstringToPoint}"
++    peer=(label="{snap.*,unconfined}"),
++
++# org.a11y.atspi.EditableText (the six members of the interface).
++dbus (send)
++    bus=accessibility
++    path="/org/a11y/atspi/accessible/root"
++    interface="org.a11y.atspi.EditableText"
++    member="{SetTextContents,InsertText,CopyText,CutText,DeleteText,PasteText}"
++    peer=(label="{snap.*,unconfined}"),
++dbus (send)
++    bus=accessibility
++    path="/org/a11y/atspi/accessible/[0-9]*"
++    interface="org.a11y.atspi.EditableText"
++    member="{SetTextContents,InsertText,CopyText,CutText,DeleteText,PasteText}"
++    peer=(label="{snap.*,unconfined}"),
++dbus (send)
++    bus=accessibility
++    path="/**/a11y/*"
++    interface="org.a11y.atspi.EditableText"
++    member="{SetTextContents,InsertText,CopyText,CutText,DeleteText,PasteText}"
++    peer=(label="{snap.*,unconfined}"),
++
++# org.a11y.atspi.Action (Get* = Get{Description,Name,LocalizedName,
++# KeyBinding,Actions}) plus the activation call.
++dbus (send)
++    bus=accessibility
++    path="/org/a11y/atspi/accessible/root"
++    interface="org.a11y.atspi.Action"
++    member="Get*"
++    peer=(label="{snap.*,unconfined}"),
++dbus (send)
++    bus=accessibility
++    path="/org/a11y/atspi/accessible/root"
++    interface="org.a11y.atspi.Action"
++    member="DoAction"
++    peer=(label="{snap.*,unconfined}"),
++dbus (send)
++    bus=accessibility
++    path="/org/a11y/atspi/accessible/[0-9]*"
++    interface="org.a11y.atspi.Action"
++    member="Get*"
++    peer=(label="{snap.*,unconfined}"),
++dbus (send)
++    bus=accessibility
++    path="/org/a11y/atspi/accessible/[0-9]*"
++    interface="org.a11y.atspi.Action"
++    member="DoAction"
++    peer=(label="{snap.*,unconfined}"),
++dbus (send)
++    bus=accessibility
++    path="/**/a11y/*"
++    interface="org.a11y.atspi.Action"
++    member="Get*"
++    peer=(label="{snap.*,unconfined}"),
++dbus (send)
++    bus=accessibility
++    path="/**/a11y/*"
++    interface="org.a11y.atspi.Action"
++    member="DoAction"
++    peer=(label="{snap.*,unconfined}"),
++
++# org.a11y.atspi.Component (Get* = Get{AccessibleAtPoint,Extents,
++# Position,Size,Layer,MDIZOrder,Alpha}) plus Contains, GrabFocus, the
++# geometry setters and the scrolling calls.
++dbus (send)
++    bus=accessibility
++    path="/org/a11y/atspi/accessible/root"
++    interface="org.a11y.atspi.Component"
++    member="Get*"
++    peer=(label="{snap.*,unconfined}"),
++dbus (send)
++    bus=accessibility
++    path="/org/a11y/atspi/accessible/root"
++    interface="org.a11y.atspi.Component"
++    member="{Contains,GrabFocus,SetExtents,SetPosition,SetSize,ScrollTo,ScrollToPoint}"
++    peer=(label="{snap.*,unconfined}"),
++dbus (send)
++    bus=accessibility
++    path="/org/a11y/atspi/accessible/[0-9]*"
++    interface="org.a11y.atspi.Component"
++    member="Get*"
++    peer=(label="{snap.*,unconfined}"),
++dbus (send)
++    bus=accessibility
++    path="/org/a11y/atspi/accessible/[0-9]*"
++    interface="org.a11y.atspi.Component"
++    member="{Contains,GrabFocus,SetExtents,SetPosition,SetSize,ScrollTo,ScrollToPoint}"
++    peer=(label="{snap.*,unconfined}"),
++dbus (send)
++    bus=accessibility
++    path="/**/a11y/*"
++    interface="org.a11y.atspi.Component"
++    member="Get*"
++    peer=(label="{snap.*,unconfined}"),
++dbus (send)
++    bus=accessibility
++    path="/**/a11y/*"
++    interface="org.a11y.atspi.Component"
++    member="{Contains,GrabFocus,SetExtents,SetPosition,SetSize,ScrollTo,ScrollToPoint}"
++    peer=(label="{snap.*,unconfined}"),
++
++# org.a11y.atspi.Selection (the seven members).
++dbus (send)
++    bus=accessibility
++    path="/org/a11y/atspi/accessible/root"
++    interface="org.a11y.atspi.Selection"
++    member="{GetSelectedChild,SelectChild,DeselectSelectedChild,IsChildSelected,SelectAll,ClearSelection,DeselectChild}"
++    peer=(label="{snap.*,unconfined}"),
++dbus (send)
++    bus=accessibility
++    path="/org/a11y/atspi/accessible/[0-9]*"
++    interface="org.a11y.atspi.Selection"
++    member="{GetSelectedChild,SelectChild,DeselectSelectedChild,IsChildSelected,SelectAll,ClearSelection,DeselectChild}"
++    peer=(label="{snap.*,unconfined}"),
++dbus (send)
++    bus=accessibility
++    path="/**/a11y/*"
++    interface="org.a11y.atspi.Selection"
++    member="{GetSelectedChild,SelectChild,DeselectSelectedChild,IsChildSelected,SelectAll,ClearSelection,DeselectChild}"
++    peer=(label="{snap.*,unconfined}"),
++
++# org.a11y.atspi.Hypertext and the Hyperlink members (hyperlink state
++# is queried on the same accessible objects that carry Hypertext).
++dbus (send)
++    bus=accessibility
++    path="/org/a11y/atspi/accessible/root"
++    interface="org.a11y.atspi.Hypertext"
++    member="{GetNLinks,GetLink,GetLinkIndex}"
++    peer=(label="{snap.*,unconfined}"),
++dbus (send)
++    bus=accessibility
++    path="/org/a11y/atspi/accessible/[0-9]*"
++    interface="org.a11y.atspi.Hypertext"
++    member="{GetNLinks,GetLink,GetLinkIndex}"
++    peer=(label="{snap.*,unconfined}"),
++dbus (send)
++    bus=accessibility
++    path="/**/a11y/*"
++    interface="org.a11y.atspi.Hypertext"
++    member="{GetNLinks,GetLink,GetLinkIndex}"
++    peer=(label="{snap.*,unconfined}"),
++dbus (send)
++    bus=accessibility
++    path="/org/a11y/atspi/accessible/root"
++    interface="org.a11y.atspi.Hyperlink"
++    member="{GetObject,GetURI,IsValid}"
++    peer=(label="{snap.*,unconfined}"),
++dbus (send)
++    bus=accessibility
++    path="/org/a11y/atspi/accessible/[0-9]*"
++    interface="org.a11y.atspi.Hyperlink"
++    member="{GetObject,GetURI,IsValid}"
++    peer=(label="{snap.*,unconfined}"),
++dbus (send)
++    bus=accessibility
++    path="/**/a11y/*"
++    interface="org.a11y.atspi.Hyperlink"
++    member="{GetObject,GetURI,IsValid}"
++    peer=(label="{snap.*,unconfined}"),
++
++# org.a11y.atspi.Document (the five members; document TEXT rides the
++# Text interface on the same object - the XML has no GetTextContents).
++dbus (send)
++    bus=accessibility
++    path="/org/a11y/atspi/accessible/root"
++    interface="org.a11y.atspi.Document"
++    member="{GetLocale,GetAttributeValue,GetAttributes,GetTextSelections,SetTextSelections}"
++    peer=(label="{snap.*,unconfined}"),
++dbus (send)
++    bus=accessibility
++    path="/org/a11y/atspi/accessible/[0-9]*"
++    interface="org.a11y.atspi.Document"
++    member="{GetLocale,GetAttributeValue,GetAttributes,GetTextSelections,SetTextSelections}"
++    peer=(label="{snap.*,unconfined}"),
++dbus (send)
++    bus=accessibility
++    path="/**/a11y/*"
++    interface="org.a11y.atspi.Document"
++    member="{GetLocale,GetAttributeValue,GetAttributes,GetTextSelections,SetTextSelections}"
++    peer=(label="{snap.*,unconfined}"),
++
++# org.a11y.atspi.Table (the 20 members of the interface) and TableCell.
++dbus (send)
++    bus=accessibility
++    path="/org/a11y/atspi/accessible/root"
++    interface="org.a11y.atspi.Table"
++    member="{GetAccessibleAt,GetIndexAt,GetRowAtIndex,GetColumnAtIndex,GetRowDescription,GetColumnDescription,GetRowExtentAt,GetColumnExtentAt,GetRowHeader,GetColumnHeader,GetSelectedRows,GetSelectedColumns,IsRowSelected,IsColumnSelected,IsSelected,AddRowSelection,AddColumnSelection,RemoveRowSelection,RemoveColumnSelection,GetRowColumnExtentsAtIndex}"
++    peer=(label="{snap.*,unconfined}"),
++dbus (send)
++    bus=accessibility
++    path="/org/a11y/atspi/accessible/[0-9]*"
++    interface="org.a11y.atspi.Table"
++    member="{GetAccessibleAt,GetIndexAt,GetRowAtIndex,GetColumnAtIndex,GetRowDescription,GetColumnDescription,GetRowExtentAt,GetColumnExtentAt,GetRowHeader,GetColumnHeader,GetSelectedRows,GetSelectedColumns,IsRowSelected,IsColumnSelected,IsSelected,AddRowSelection,AddColumnSelection,RemoveRowSelection,RemoveColumnSelection,GetRowColumnExtentsAtIndex}"
++    peer=(label="{snap.*,unconfined}"),
++dbus (send)
++    bus=accessibility
++    path="/**/a11y/*"
++    interface="org.a11y.atspi.Table"
++    member="{GetAccessibleAt,GetIndexAt,GetRowAtIndex,GetColumnAtIndex,GetRowDescription,GetColumnDescription,GetRowExtentAt,GetColumnExtentAt,GetRowHeader,GetColumnHeader,GetSelectedRows,GetSelectedColumns,IsRowSelected,IsColumnSelected,IsSelected,AddRowSelection,AddColumnSelection,RemoveRowSelection,RemoveColumnSelection,GetRowColumnExtentsAtIndex}"
++    peer=(label="{snap.*,unconfined}"),
++dbus (send)
++    bus=accessibility
++    path="/org/a11y/atspi/accessible/root"
++    interface="org.a11y.atspi.TableCell"
++    member="{GetRowColumnSpan,GetColumnHeaderCells,GetRowHeaderCells}"
++    peer=(label="{snap.*,unconfined}"),
++dbus (send)
++    bus=accessibility
++    path="/org/a11y/atspi/accessible/[0-9]*"
++    interface="org.a11y.atspi.TableCell"
++    member="{GetRowColumnSpan,GetColumnHeaderCells,GetRowHeaderCells}"
++    peer=(label="{snap.*,unconfined}"),
++dbus (send)
++    bus=accessibility
++    path="/**/a11y/*"
++    interface="org.a11y.atspi.TableCell"
++    member="{GetRowColumnSpan,GetColumnHeaderCells,GetRowHeaderCells}"
++    peer=(label="{snap.*,unconfined}"),
++
++# org.a11y.atspi.Cache GetItems (the GTK4 cache object the client
++# populates; mirrors desktop-legacy's cache grant).
++dbus (send)
++    bus=accessibility
++    path="/org/a11y/atspi/cache"
++    interface="org.a11y.atspi.Cache"
++    member="GetItems"
++    peer=(label="{snap.*,unconfined}"),
++
++# --- tree-read sends (the completion of the reader role): these
++# were previously granted ONLY by desktop-legacy; the reader role is
++# the one complete statement of the reader send-set, so they are
++# enumerated here too. org.a11y.atspi.Accessible Get* is the tree walk
++# itself (GetChildAtIndex, GetChildren, GetRole, GetState,
++# GetAttributes...); org.freedesktop.DBus.Properties Get{,All} the
++# property reads (Name, Description); org.a11y.atspi.Collection
++# GetMatches the pyatspi tree search; org.a11y.atspi.Application
++# GetApplicationBusAddress the registration address fetch. Same three
++# path shapes (the classic atk-bridge numeric paths included) and the
++# same application-peer alternation as every reader send above - the
++# classic-path widening came from the live gate evidence (orca denied
++# Accessible Get* and Collection GetMatches at
++# /org/a11y/atspi/accessible/<n>).
++dbus (send)
++    bus=accessibility
++    path="/org/a11y/atspi/accessible/root"
++    interface="org.a11y.atspi.Accessible"
++    member="Get*"
++    peer=(label="{snap.*,unconfined}"),
++dbus (send)
++    bus=accessibility
++    path="/org/a11y/atspi/accessible/[0-9]*"
++    interface="org.a11y.atspi.Accessible"
++    member="Get*"
++    peer=(label="{snap.*,unconfined}"),
++dbus (send)
++    bus=accessibility
++    path="/**/a11y/*"
++    interface="org.a11y.atspi.Accessible"
++    member="Get*"
++    peer=(label="{snap.*,unconfined}"),
++dbus (send)
++    bus=accessibility
++    path="/org/a11y/atspi/accessible/root"
++    interface="org.freedesktop.DBus.Properties"
++    member="Get{,All}"
++    peer=(label="{snap.*,unconfined}"),
++dbus (send)
++    bus=accessibility
++    path="/org/a11y/atspi/accessible/[0-9]*"
++    interface="org.freedesktop.DBus.Properties"
++    member="Get{,All}"
++    peer=(label="{snap.*,unconfined}"),
++dbus (send)
++    bus=accessibility
++    path="/**/a11y/*"
++    interface="org.freedesktop.DBus.Properties"
++    member="Get{,All}"
++    peer=(label="{snap.*,unconfined}"),
++dbus (send)
++    bus=accessibility
++    path="/org/a11y/atspi/accessible/root"
++    interface="org.a11y.atspi.Collection"
++    member="GetMatches"
++    peer=(label="{snap.*,unconfined}"),
++dbus (send)
++    bus=accessibility
++    path="/org/a11y/atspi/accessible/[0-9]*"
++    interface="org.a11y.atspi.Collection"
++    member="GetMatches"
++    peer=(label="{snap.*,unconfined}"),
++dbus (send)
++    bus=accessibility
++    path="/**/a11y/*"
++    interface="org.a11y.atspi.Collection"
++    member="GetMatches"
++    peer=(label="{snap.*,unconfined}"),
++dbus (send)
++    bus=accessibility
++    path="/org/a11y/atspi/accessible/root"
++    interface="org.a11y.atspi.Application"
++    member="GetApplicationBusAddress"
++    peer=(label="{snap.*,unconfined}"),
++
++# The reader's liveness probe of application peers: the reader pings
++# each app peer with org.freedesktop.DBus.Peer.Ping at the connection
++# root during its startup handshake (the denial that motivated the
++# rule: 3x orca -> gnome-shell on the private bus at path=/, the same
++# shape the registry's own health check uses - the registry
++# DISABLES an app whose ping errors, so its slot-side rule mirrors
++# this one). The ping
++# targets application peers, so it keeps the application-peer
++# alternation of every reader send above.
++dbus (send)
++    bus=accessibility
++    path=/
++    interface=org.freedesktop.DBus.Peer
++    member=Ping
++    peer=(label="{snap.*,unconfined}"),
++
++# org.a11y.atspi.Value.SetCurrentValue: Value has no methods in the
++# interface XML - it is properties-only (MinimumValue/MaximumValue/
++# CurrentValue). The reads ride the client Properties Get{,All} grant;
++# setting the value is this Properties.Set rule, scoped to the same
++# three application-tree shapes and the same application peers as every
++# reader send above (a reader that can read the whole tree can also
++# drive its Value properties; kept explicit here so the role is the
++# one complete statement of the reader send-set).
++dbus (send)
++    bus=accessibility
++    path="/org/a11y/atspi/accessible/root"
++    interface="org.freedesktop.DBus.Properties"
++    member="Set"
++    peer=(label="{snap.*,unconfined}"),
++dbus (send)
++    bus=accessibility
++    path="/org/a11y/atspi/accessible/[0-9]*"
++    interface="org.freedesktop.DBus.Properties"
++    member="Set"
++    peer=(label="{snap.*,unconfined}"),
++dbus (send)
++    bus=accessibility
++    path="/**/a11y/*"
++    interface="org.freedesktop.DBus.Properties"
++    member="Set"
++    peer=(label="{snap.*,unconfined}"),
++
++# --- registry-side sends (the registry and the DeviceEventController
++# live in at-spi2-registryd inside the provider). Peer pinned exactly
++# like desktop-legacy's existing registry sends: the registry name on
++# the provider's label glob, plus the legacy unconfined registry.
++# Registration: the reader's event listeners (RegisterEvent covers the
++# device/mouse event types too) and the DEC keystroke-listener
++# keysets; Generate{Keyboard,Mouse}Event is the reader's synthetic
++# input path (flat-review click, key synthesis) - it flows through the
++# registry daemon, which mediates the real input device, not directly
++# to applications.
++dbus (send)
++    bus=accessibility
++    path="/org/a11y/atspi/registry"
++    interface="org.a11y.atspi.Registry"
++    member="{RegisterEvent,DeregisterEvent,GetRegisteredEvents}"
++    peer=(name=org.a11y.atspi.Registry, label="{snap.ubuntu-desktop-a11y.*,unconfined}"),
++dbus (send)
++    bus=accessibility
++    path="/org/a11y/atspi/registry/deviceeventcontroller"
++    interface="org.a11y.atspi.DeviceEventController"
++    member="{RegisterKeystrokeListener,DeregisterKeystrokeListener,GetKeystrokeListeners,GenerateKeyboardEvent,GenerateMouseEvent,NotifyListenersSync,NotifyListenersAsync}"
++    peer=(name=org.a11y.atspi.Registry, label="{snap.ubuntu-desktop-a11y.*,unconfined}"),
++`
++
++const accessibilityProviderConnectedSlotAppArmor = `
++# Description: Allow the accessibility provider's confined bus daemon to
++# use the libapparmor kernel-query interface and to run its private
++# (type=accessibility) D-Bus bus under AppArmor mediation. This
++# discloses the AppArmor policy for all processes to the daemon via
++# query answers; the unnamed dbus rules below admit only the provider's
++# own peers, and the remaining rules are the path/interface/member-
++# scoped app-facing join surface for desktop-legacy clients.
++#
++# Privilege placement: every rule here is a CONNECTED-slot
++# grant — a slot with no connected plug contributes no rules at all,
++# and a disconnect removes all of them. The base declaration denies
++# installation of this slot unless a snap-declaration explicitly
++# allows it, so no snap can obtain these grants merely by declaring
++# the slot.
++
++# aa_find_mountpoint(): setmntent("/proc/mounts") to locate securityfs
++@{PROC}/@{pid}/mounts                   r,
++# aa_query_label(): open .access O_RDWR (write the query, read the result)
++/sys/kernel/security/apparmor/.access   rw,
++
++# The launcher binds its bus socket on the conventional at-spi runtime
++# path: launch-a11y-bus overrides XDG_RUNTIME_DIR to the host
++# per-uid runtime dir, so unmodified client policy (desktop-legacy's
++# stock /run/user/<uid>/at-spi/bus* rule) reaches the socket and no
++# snap.* wildcard is needed anywhere.
++#
++# The socket path is part of the interface contract: a revision that
++# moves the socket (e.g. by overriding XDG_RUNTIME_DIR)
++# is out of contract and fails LOUDLY, not silently — the mkdir at the
++# moved path is denied, the launcher's anonymous
++# /tmp fallback address is unreachable by clients (desktop-legacy's
++# socket rule pins the conventional path), and clients crash-loop on
++# the dangling address. The path is deliberately NOT derived from snap
++# metadata: no declared-path metadata exists (the path is an
++# at-spi2-core compiled-in convention set by the launcher), and the
++# client-side socket rule lives in desktop-legacy, which cannot see a
++# provider slot attribute. A path change is forbidden by contract; any
++# future support for relocated sockets needs a cross-interface
++# mechanism that moves the client rule too (upstream work).
++owner /run/user/[0-9]*/at-spi/   rw,
++owner /run/user/[0-9]*/at-spi/** rw,
++
++# The private bus (type=accessibility) contract for the provider's own
++# daemon and registry (both run under this snap's label). The kernel
++# evaluates these rules when the daemon queries: driver-destined
++# messages (Hello, AddMatch, ListNames, GetConnection*), the registry's
++# name ownership, driver-originated signals (NameAcquired,
++# NameOwnerChanged), and calls routed to the registry. Peers are the
++# provider's own apps (same-snap clients plus the launcher and
++# at-spi2-registryd, which share the bus app's profile) and unconfined
++# host processes; cross-snap clients join via their own consent path
++# (upstream: the provider-interface client rules). Derived from the
++# phase-1 live matrix under real mediation.
++dbus (bind)
++    bus=accessibility
++    name=org.a11y.atspi.Registry,
++dbus (receive)
++    bus=accessibility
++    peer=(label="{snap.@{SNAP_INSTANCE_NAME}.*,unconfined}"),
++dbus (send)
++    bus=accessibility
++    peer=(label="{snap.@{SNAP_INSTANCE_NAME}.*,unconfined}"),
++
++# Provider-to-app sends (live evidence from the first cross-snap
++# registration: the calculator
++# registered and was then dropped from the desktop tree by the
++# registry's health check). The contract is not receive-only: the
++# registry and daemon address cross-snap clients too. All rules are
++# interface/member/path-scoped and never name-less reads of app trees.
++#
++# The registry health-checks every registered application with
++# org.freedesktop.DBus.Peer.Ping at path "/" every 30s
++# (registryd/registry.c ping_applications) and DISABLES an app whose
++# ping errors ("Disabling unresponsive app", ChildrenChanged remove) -
++# with the unnamed send rule pinned to the provider's own peers, every
++# cross-snap app was disabled half a minute after registering.
++dbus (send)
++    bus=accessibility
++    path=/
++    interface=org.freedesktop.DBus.Peer
++    member=Ping
++    peer=(label=snap.*),
++
++# The registry assigns each application its Id property after Embed
++# (call_set_id: org.freedesktop.DBus.Properties.Set on the app's root
++# object, which every at-spi app hosts at
++# /org/a11y/atspi/accessible/root).
++dbus (send)
++    bus=accessibility
++    path=/org/a11y/atspi/accessible/root
++    interface=org.freedesktop.DBus.Properties
++    member=Set
++    peer=(label=snap.*),
++
++# The registry broadcasts listener bookkeeping when a reader registers
++# or deregisters an event (impl_RegisterEvent / remove_events), and the
++# device event controller its keystroke-listener bookkeeping
++# (deviceeventcontroller.c: KeystrokeListener{Registered,Deregistered}
++# on the DeviceEventListener interface at the DEC path - the bake-wide
++# denial capture that motivated the rule was 433 denials, all
++# registryd->gnome-shell, with the rule absent).
++dbus (send)
++    bus=accessibility
++    path=/org/a11y/atspi/registry
++    interface=org.a11y.atspi.Registry
++    member=EventListener{Registered,Deregistered}
++    peer=(name=org.freedesktop.DBus, label=snap.*),
++dbus (send)
++    bus=accessibility
++    path=/org/a11y/atspi/registry/deviceeventcontroller
++    interface=org.a11y.atspi.DeviceEventListener
++    member=KeystrokeListener{Registered,Deregistered}
++    peer=(name=org.freedesktop.DBus, label=snap.*),
++
++# The app-facing join surface for desktop-legacy clients: unmodified
++# store apps reach this provider with only their
++# desktop-legacy plug (they cannot declare per-provider plugs), so the
++# receives below mirror, for peer=(label=snap.*), exactly the messages
++# the client side grants toward this snap:
++# abstractions/dbus-accessibility-strict's driver handshake and
++# desktop-legacy's pinned org.a11y.atspi.Registry sends. Every rule is
++# scoped by path/interface/member - this is deliberately NOT the
++# unnamed tree-walking surface: the provider never reads app
++# trees; only readers do, under their own client rules.
++#
++# The consent model, stated honestly: the socket connect is
++# NOT a per-provider consent act — desktop-legacy auto-connects for
++# every store snap, so the only peers denied at the socket are snaps
++# without desktop-legacy (a consent-less snap's connect() to the
++# private bus is denied with EACCES). Admission to the bus therefore
++# means "any GUI snap".
++# What gates the PRIVILEGED access on top of admission:
++#   - installation of this slot: denied by the base declaration unless
++#     a snap-declaration allows it;
++#   - every rule in this snippet: rides the connection (removed on
++#     disconnect);
++#   - tree reads across snaps: a reader grant — the a11y client
++#     receive in desktop-legacy admits reader-surface calls only from
++#     reader-role senders (kernel-checked on the sender side) or the
++#     provider's label;
++#   - the session-bus GetAddress path: the only leg still behind an
++#     explicit plug consent (dbus-a11y-bus-client), wired manually.
++
++# Live evidence (the first cross-snap gate, from the running desktop):
++# gnome-calculator, gnome-shell and xdg-desktop-portal-gtk all connect to the private bus
++# socket and are denied at the Hello receive (mask=receive
++# label=snap.ubuntu-desktop-a11y.bus peer_label=<client>), while the
++# session-bus GetAddress passes both sides - the join was the wall.
++dbus (receive)
++    bus=accessibility
++    path=/org/freedesktop/DBus
++    interface=org.freedesktop.DBus
++    member={Hello,AddMatch,RemoveMatch,GetNameOwner,NameHasOwner,StartServiceByName}
++    peer=(label=snap.*),
++
++# Tree registration: the app embeds its root object into the registry
++# (the atk-bridge/GTK4 registration call, gtk_at_spi_root_register) -
++# the mirror of desktop-legacy's pinned Socket.Embed send.
++dbus (receive)
++    bus=accessibility
++    path=/org/a11y/atspi/accessible/root
++    interface=org.a11y.atspi.Socket
++    member=Embed
++    peer=(label=snap.*),
++
++# The reader-side registry and device-event-controller calls, mirrored
++# from desktop-legacy's remaining sends pinned to
++# name=org.a11y.atspi.Registry, so a cross-snap reader can run its full
++# flow against this provider.
++dbus (receive)
++    bus=accessibility
++    path=/org/a11y/atspi/registry
++    interface=org.a11y.atspi.Registry
++    member=GetRegisteredEvents
++    peer=(label=snap.*),
++dbus (receive)
++    bus=accessibility
++    path=/org/a11y/atspi/registry/deviceeventcontroller
++    interface=org.a11y.atspi.DeviceEventController
++    member={GetDeviceEventListeners,GetKeystrokeListeners,NotifyListenersSync}
++    peer=(label=snap.*),
++
++# The status object the launcher serves on the session bus next to
++# org.a11y.Bus (/org/a11y/bus): property READS are the GTK 4.16+ a11y
++# activation gate (org.a11y.Status.IsEnabled) and the gate-2 probe gap
++# (busctl introspect of org.a11y.Status was denied for every peer - the
++# generic dbus-slot receive rules pin org.a11y.Bus, and their
++# name-derived path /org/a11y/Bus mismatches the served object path).
++# Reads only: a confined client must not be able to flip a11y state
++# from here; the write route stays with unconfined callers and the
++# gsettings/dconf path. The generic dbus-slot snippets cannot express
++# this scoping, so the provider interface carries it (the slot-hosting
++# snap's profile is the launcher's profile).
++dbus (receive)
++    bus=session
++    path=/org/a11y/bus
++    interface=org.freedesktop.DBus.Properties
++    member={Get,GetAll}
++    peer=(label="{snap.*,unconfined}"),
++dbus (receive)
++    bus=session
++    path=/org/a11y/bus
++    interface=org.freedesktop.DBus.Introspectable
++    member=Introspect
++    peer=(label="{snap.*,unconfined}"),
++
++# The session-bus GetAddress surface for desktop-legacy clients.
++# desktop-legacy clients cannot declare per-provider plugs, so they
++# reach the provider through this receive-only rule; it is scoped to
++# the one method the a11y join needs on the session bus, at the served
++# object path. The generic dbus connected-slot rules do NOT admit
++# confined peers interface-wide (that would remove the receive half of
++# the dbus two-sided check for every session dbus slot on the system),
++# so the provider interface carries this surface itself. Every other
++# member of org.a11y.Bus stays behind the plug's own connection
++# consent, and unconfined callers are covered by the generic
++# unconfined-peer block.
++dbus (receive)
++    bus=session
++    path=/org/a11y/bus
++    interface=org.a11y.Bus
++    member=GetAddress
++    peer=(label=snap.*),
++`
++
++const accessibilityProviderConnectedSlotSecComp = `
++# Description: Allow libapparmor's aa_getcon() (read own confinement)
++# via the LSM self-attribute syscall. dbus' bus_apparmor_full_init()
++# calls aa_getcon() for the daemon's own label when mediation is
++# enabled; the strict template's syscall filter denies lsm_get_self_attr
++# (kernel 6.8+), libapparmor treats the EPERM as "syscall present but
++# denied at the hook level" and does NOT fall back to /proc/<pid>/attr,
++# and the bus exits with "Error getting AppArmor context of bus"
++# (phase-1 capture under real mediation). Read-only use; lsm_set_self_attr stays denied.
++# Connected-slot grant: rides the connection like every other
++# provider privilege.
++lsm_get_self_attr
++`
++
++type accessibilityProviderInterface struct{}
++
++func (iface *accessibilityProviderInterface) Name() string {
++	return "accessibility-provider"
++}
++
++func (iface *accessibilityProviderInterface) StaticInfo() interfaces.StaticInfo {
++	return interfaces.StaticInfo{
++		Summary:              accessibilityProviderSummary,
++		BaseDeclarationPlugs: accessibilityProviderBaseDeclarationPlugs,
++		BaseDeclarationSlots: accessibilityProviderBaseDeclarationSlots,
++	}
++}
++
++func (iface *accessibilityProviderInterface) AppArmorConnectedSlot(spec *apparmor.Specification, plug *interfaces.ConnectedPlug, slot *interfaces.ConnectedSlot) error {
++	spec.AddSnippet(accessibilityProviderConnectedSlotAppArmor)
++	return nil
++}
++
++func (iface *accessibilityProviderInterface) AppArmorConnectedPlug(spec *apparmor.Specification, plug *interfaces.ConnectedPlug, slot *interfaces.ConnectedSlot) error {
++	spec.AddSnippet(accessibilityProviderConnectedPlugAppArmor)
++	return nil
++}
++
++func (iface *accessibilityProviderInterface) SecCompConnectedSlot(spec *seccomp.Specification, plug *interfaces.ConnectedPlug, slot *interfaces.ConnectedSlot) error {
++	spec.AddSnippet(accessibilityProviderConnectedSlotSecComp)
++	return nil
++}
++
++func (iface *accessibilityProviderInterface) AutoConnect(*snap.PlugInfo, *snap.SlotInfo) bool {
++	// provider capability, never auto-connected
++	return false
++}
++
++func init() {
++	registerIface(&accessibilityProviderInterface{})
++}
+diff --git a/interfaces/builtin/accountsservice.go b/interfaces/builtin/accountsservice.go
+new file mode 100644
+index 0000000000..1f2e6a00c5
+--- /dev/null
++++ b/interfaces/builtin/accountsservice.go
+@@ -0,0 +1,384 @@
++// -*- Mode: Go; indent-tabs-mode: t -*-
++
++/*
++ * Copyright (C) 2026 Canonical Ltd
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 3 as
++ * published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ *
++ */
++
++package builtin
++
++import (
++	"strconv"
++	"strings"
++
++	"github.com/snapcore/snapd/interfaces"
++	"github.com/snapcore/snapd/interfaces/apparmor"
++	"github.com/snapcore/snapd/interfaces/seccomp"
++	"github.com/snapcore/snapd/osutil"
++	"github.com/snapcore/snapd/snap"
++)
++
++// The accountsservice interface supports running AccountsService
++// (org.freedesktop.Accounts) as a strictly-confined provider snap: the
++// slot side is the daemon recipe (file, capability, seccomp and D-Bus
++// receive rules), the plug side is the client recipe. The slot-side
++// policy is the account-control plug recipe re-emitted for a slot, with
++// the additions a confined daemon needs that the account-control plug
++// never had (the daemon was always the unconfined core daemon until
++// now): /var/lib/AccountsService rw, the adduser/perl helper chain,
++// peer-less D-Bus receive rules so confined clients with profiles of
++// their own (the gdm greeter) and unconfined callers (provd, admin
++// tools) can both call the API, and a layout-independent write to the
++// home-directory tree the helpers create accounts in.
++//
++// The name deliberately differs from the existing "accounts-service"
++// interface (the session-bus org.freedesktop.Accounts client plug).
++const accountsserviceSummary = `allows operating as or interacting with the AccountsService user-account service`
++
++const accountsserviceBaseDeclarationSlots = `
++  accountsservice:
++    allow-installation:
++      slot-snap-type:
++        - app
++    deny-connection:
++      on-classic: false
++    deny-auto-connection: true
++`
++
++// The daemon (slot-side) recipe. This is the account-control PLUG recipe
++// (the file/capability set useradd/userdel/chpasswd need on Ubuntu Core,
++// where the account databases live in /var/lib/extrausers) re-emitted as
++// slot policy, plus what the confined daemon itself needs: its own state
++// directory, the helper binaries it execs (including the perl adduser
++// the desktop variant bakes), and peer-less D-Bus receive rules.
++const accountsservicePermanentSlotAppArmor = `
++# Description: Allow operating as the AccountsService daemon. This gives
++# privileged access to the system's user-account databases.
++
++#include <abstractions/dbus-strict>
++
++# Allow binding and owning the service's connection name
++dbus (bind)
++    bus=system
++    name="org.freedesktop.Accounts",
++dbus (send)
++    bus=system
++    path=/org/freedesktop/DBus
++    interface=org.freedesktop.DBus
++    member="{Request,Release}Name"
++    peer=(name=org.freedesktop.DBus, label=unconfined),
++
++# The daemon identifies callers (uid/pid) to authorize privileged
++# operations via polkit
++dbus (send)
++    bus=system
++    path=/org/freedesktop/DBus
++    interface=org.freedesktop.DBus
++    member="GetConnectionUnix{ProcessID,User}"
++    peer=(label=unconfined),
++
++# Receive API calls from any peer. The clients are the confined gdm
++# profile (neither unconfined nor a plug security tag), confined snap
++# clients and unconfined callers (provd, admin tools), so these rules
++# must not constrain the peer label.
++dbus (receive)
++    bus=system
++    path=/org/freedesktop/Accounts{,/User[0-9]*}
++    interface=org.freedesktop.Accounts{,.User},
++dbus (receive)
++    bus=system
++    path=/org/freedesktop/Accounts{,/User[0-9]*}
++    interface=org.freedesktop.DBus.Properties,
++dbus (receive)
++    bus=system
++    path=/org/freedesktop/Accounts{,/User[0-9]*}
++    interface=org.freedesktop.DBus.Introspectable
++    member=Introspect,
++dbus (receive)
++    bus=system
++    path=/org/freedesktop/Accounts{,/User[0-9]*}
++    interface=org.freedesktop.DBus.Peer
++    member=Ping,
++
++# The daemon watches the polkit authority so cached authorization
++# decisions are dropped when it changes
++dbus (receive)
++    bus=system
++    path=/org/freedesktop/PolicyKit1/Authority
++    interface=org.freedesktop.PolicyKit1.Authority
++    member=Changed
++    peer=(label=unconfined),
++
++# Replies and emitted signals (PropertiesChanged, Changed) go to peers
++# of any label, including confined snap clients
++dbus (send)
++    bus=system
++    path=/org/freedesktop/Accounts{,/User[0-9]*},
++dbus (send)
++    bus=system
++    path=/org/freedesktop/Accounts{,/User[0-9]*}
++    interface=org.freedesktop.DBus*,
++
++# The daemon's own state: cached user metadata and face icons
++/var/lib/AccountsService/ r,
++/var/lib/AccountsService/** rwkl,
++
++# Allow modifying the non-system extrausers NSS database. The extrausers
++# database is used on Ubuntu Core devices to manage both privileged and
++# unprivileged users (since /etc/passwd, /etc/group, etc are all
++# read-only). The daemon edits these files directly (its user-creation
++# and shell/account-type changes are compiled-in extrausers writes), and
++# the helpers below also maintain them.
++/var/lib/extrausers/ r,
++/var/lib/extrausers/** rwkl,
++
++# Helper binaries the daemon execs. All are host-path binaries from the
++# base: adduser (perl, configured USE_EXTRAUSERS) creates accounts,
++# userdel removes them, usermod edits GECOS and account type, chpasswd
++# -e sets passwords into extrausers, passwd and chage cover the
++# password-mode and expiry operations.
++/{,usr/}sbin/adduser ixr,
++/{,usr/}sbin/user{del,mod} ixr,
++/{,usr/}sbin/chpasswd ixr,
++/{,usr/}bin/passwd ixr,
++/{,usr/}bin/chage ixr,
++
++# adduser is a perl script; it needs the interpreter and its module tree
++/{,usr/}bin/perl ixr,
++/usr/share/perl{,5}/** r,
++/etc/adduser.conf r,
++# adduser takes a lock file here (a plain file, not a directory)
++/run/adduser rwk,
++/run/adduser/{,**} rwk,
++
++# Needed by the shadow helpers
++/etc/login.defs r,
++/etc/default/useradd r,
++/etc/default/nss r,
++/etc/pam.d/{,*} r,
++/{,usr/}lib/@{multiarch}/security/* ixr,
++
++# Needed by useradd/usermod
++network netlink raw,
++capability audit_write,
++capability chown,
++capability fowner,
++capability fsetid,
++
++# The helpers write login accounting records
++# faillog tracks failed events, lastlog maintains records of the last
++# time a user successfully logged in, tallylog maintains records of
++# failures.
++#include <abstractions/wutmp>
++/var/log/faillog rwk,
++/var/log/lastlog rwk,
++/var/log/tallylog rwk,
++
++# Helper execed on SetLanguage to validate the requested locale
++/usr/share/language-tools/language-validate ixr,
++/usr/share/language-tools/{,*} r,
++
++# Daemon reads
++/etc/default/locale r,
++/etc/shadow r,
++/etc/shells r,
++/etc/gdm3/custom.conf r,
++/etc/systemd/system/display-manager.service r,
++/etc/lightdm/lightdm.conf r,
++/run/systemd/seats/ r,
++/run/systemd/seats/* r,
++# the systemd NSS source probes the userdb directory; the varlink
++# protocol CONNECTS (writes) to the per-service sockets when resolving
++# systemd dynamic users (the transient wizard session user)
++/run/systemd/userdb/ r,
++/run/systemd/userdb/* rw,
++
++# The helpers create account home directories under /home
++/home/ r,
++/home/** rwkl,
++`
++
++const accountsserviceConnectedSlotAppArmor = `
++# Allow connected clients to interact with the AccountsService service.
++
++dbus (receive, send)
++    bus=system
++    path=/org/freedesktop/Accounts{,/User[0-9]*}
++    interface=org.freedesktop.Accounts{,.User}
++    peer=(label=###PLUG_SECURITY_TAGS###),
++
++dbus (receive, send)
++    bus=system
++    path=/org/freedesktop/Accounts{,/User[0-9]*}
++    interface=org.freedesktop.DBus.Properties
++    peer=(label=###PLUG_SECURITY_TAGS###),
++
++# Allow clients to introspect the service
++dbus (receive)
++    bus=system
++    path=/org/freedesktop/Accounts{,/User[0-9]*}
++    interface=org.freedesktop.DBus.Introspectable
++    member=Introspect
++    peer=(label=###PLUG_SECURITY_TAGS###),
++`
++
++const accountsserviceConnectedPlugAppArmor = `
++# Description: Allow using the AccountsService service. This gives
++# access to user-account management (subject to polkit authorization on
++# the service side).
++
++#include <abstractions/dbus-strict>
++
++dbus (send)
++    bus=system
++    path=/org/freedesktop/Accounts{,/User[0-9]*}
++    interface=org.freedesktop.DBus.Peer
++    member=Ping
++    peer=(label=###SLOT_SECURITY_TAGS###),
++dbus (receive, send)
++    bus=system
++    path=/org/freedesktop/Accounts{,/User[0-9]*}
++    interface=org.freedesktop.DBus.Properties
++    peer=(label=###SLOT_SECURITY_TAGS###),
++# do not use peer=(label=unconfined) here since this is DBus activated
++dbus (send)
++    bus=system
++    path=/org/freedesktop/Accounts{,/User[0-9]*}
++    interface=org.freedesktop.DBus.Properties
++    member="Get{,All}",
++
++# Allow access to the Accounts API
++dbus (send)
++    bus=system
++    path=/org/freedesktop/Accounts
++    interface=org.freedesktop.Accounts
++    peer=(label=###SLOT_SECURITY_TAGS###),
++dbus (send)
++    bus=system
++    path=/org/freedesktop/Accounts/User[0-9]*
++    interface=org.freedesktop.Accounts.User
++    peer=(label=###SLOT_SECURITY_TAGS###),
++
++# Receive Accounts property changed events
++dbus (receive)
++    bus=system
++    path=/org/freedesktop/Accounts{,/User[0-9]*}
++    interface=org.freedesktop.DBus.Properties
++    member=PropertiesChanged
++    peer=(label=###SLOT_SECURITY_TAGS###),
++
++# Allow clients to introspect the service
++# do not use peer=(label=unconfined) here since this is DBus activated
++dbus (send)
++    bus=system
++    path=/org/freedesktop/Accounts{,/User[0-9]*}
++    interface=org.freedesktop.DBus.Introspectable
++    member=Introspect,
++`
++
++// The shadow helpers chown newly created files (account homes to their
++// new uid:gid, spool files to the group owning /etc/shadow) and use the
++// kernel audit netlink socket.
++const accountsserviceSlotSecCompTemplate = `
++# the account helpers chown homes/files to arbitrary uid:gid pairs
++chown
++chown32
++fchown
++fchown32
++fchownat
++lchown
++lchown32
++
++# the shadow helpers require chowning to 0:'{{group}}'
++fchown - u:root {{group}}
++fchown32 - u:root {{group}}
++
++# from libaudit1
++bind
++socket AF_NETLINK - NETLINK_AUDIT
++`
++
++type accountsserviceInterface struct {
++	commonInterface
++	secCompSnippet string
++}
++
++func makeAccountsserviceSecCompSnippet() (string, error) {
++	gid, err := osutil.FindGidOwning("/etc/shadow")
++	if err != nil {
++		return "", err
++	}
++
++	snippet := strings.Replace(accountsserviceSlotSecCompTemplate,
++		"{{group}}", strconv.FormatUint(gid, 10), -1)
++
++	return snippet, nil
++}
++
++func (iface *accountsserviceInterface) SecCompPermanentSlot(spec *seccomp.Specification, slot *snap.SlotInfo) error {
++	if iface.secCompSnippet == "" {
++		// Cache the snippet after it's successfully computed once
++		snippet, err := makeAccountsserviceSecCompSnippet()
++		if err != nil {
++			return err
++		}
++		iface.secCompSnippet = snippet
++	}
++	spec.AddSnippet(iface.secCompSnippet)
++	return nil
++}
++
++func (iface *accountsserviceInterface) AppArmorPermanentSlot(spec *apparmor.Specification, slot *snap.SlotInfo) error {
++	if !implicitSystemPermanentSlot(slot) {
++		spec.AddSnippet(accountsservicePermanentSlotAppArmor)
++	}
++	return nil
++}
++
++func (iface *accountsserviceInterface) AppArmorConnectedSlot(spec *apparmor.Specification, plug *interfaces.ConnectedPlug, slot *interfaces.ConnectedSlot) error {
++	if !implicitSystemConnectedSlot(slot) {
++		old := "###PLUG_SECURITY_TAGS###"
++		new := plug.LabelExpression()
++		snippet := strings.Replace(accountsserviceConnectedSlotAppArmor, old, new, -1)
++		spec.AddSnippet(snippet)
++	}
++	return nil
++}
++
++func (iface *accountsserviceInterface) AppArmorConnectedPlug(spec *apparmor.Specification, plug *interfaces.ConnectedPlug, slot *interfaces.ConnectedSlot) error {
++	old := "###SLOT_SECURITY_TAGS###"
++	var new string
++	if implicitSystemConnectedSlot(slot) {
++		new = "unconfined"
++	} else {
++		new = slot.LabelExpression()
++	}
++	snippet := strings.Replace(accountsserviceConnectedPlugAppArmor, old, new, -1)
++	spec.AddSnippet(snippet)
++	return nil
++}
++
++func (iface *accountsserviceInterface) AutoConnect(*snap.PlugInfo, *snap.SlotInfo) bool {
++	// allow what declarations allowed
++	return true
++}
++
++func init() {
++	registerIface(&accountsserviceInterface{commonInterface: commonInterface{
++		name:                 "accountsservice",
++		summary:              accountsserviceSummary,
++		baseDeclarationSlots: accountsserviceBaseDeclarationSlots,
++	}})
++}
+diff --git a/interfaces/builtin/bolt.go b/interfaces/builtin/bolt.go
+new file mode 100644
+index 0000000000..fc629663fa
+--- /dev/null
++++ b/interfaces/builtin/bolt.go
+@@ -0,0 +1,349 @@
++// -*- Mode: Go; indent-tabs-mode: t -*-
++
++/*
++ * Copyright (C) 2026 Canonical Ltd
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 3 as
++ * published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ *
++ */
++
++package builtin
++
++import (
++	"strings"
++
++	"github.com/snapcore/snapd/interfaces"
++	"github.com/snapcore/snapd/interfaces/apparmor"
++	"github.com/snapcore/snapd/interfaces/seccomp"
++	"github.com/snapcore/snapd/snap"
++)
++
++// The bolt interface supports running boltd (org.freedesktop.bolt) as
++// a strictly-confined provider snap: the slot side is the daemon
++// recipe (D-Bus receive rules, the enrolled-device store, and the
++// thunderbolt sysfs access through which the daemon enumerates,
++// authorizes and manages devices), the plug side is the client recipe
++// for bolt consumers (the shell's thunderbolt status agent and
++// notifications, the control-center Thunderbolt panel, and boltctl).
++//
++// The daemon runs as root (the fat base never had a bolt user; its
++// unit and D-Bus service entry both run it as root) and authorizes
++// privileged operations via polkit, for which the snap carries the
++// built-in polkit plug.
++const boltSummary = `allows operating as or interacting with the bolt thunderbolt service`
++
++const boltBaseDeclarationSlots = `
++  bolt:
++    allow-installation:
++      slot-snap-type:
++        - app
++    deny-connection:
++      on-classic: false
++    deny-auto-connection: true
++`
++
++// The daemon (slot-side) recipe: peer-less D-Bus receive rules so
++// confined clients (the session shell, control-center) and unconfined
++// callers (admin tools) can both call the API, the /var/lib/boltd
++// device store, and the sysfs paths the daemon reads (enumeration,
++// DMI identification) and writes (device authorization, NVM firmware
++// updates, force power).
++const boltPermanentSlotAppArmor = `
++# Description: Allow operating as the bolt thunderbolt daemon. This
++# gives privileged access to thunderbolt device management, including
++# device authorization and enrollment.
++
++#include <abstractions/dbus-strict>
++
++# Allow binding and owning the service's connection name
++dbus (bind)
++    bus=system
++    name="org.freedesktop.bolt",
++dbus (send)
++    bus=system
++    path=/org/freedesktop/DBus
++    interface=org.freedesktop.DBus
++    member="{Request,Release}Name"
++    peer=(name=org.freedesktop.DBus, label=unconfined),
++
++# The daemon identifies callers (uid/pid) to authorize privileged
++# operations via polkit
++dbus (send)
++    bus=system
++    path=/org/freedesktop/DBus
++    interface=org.freedesktop.DBus
++    member="GetConnectionUnix{ProcessID,User}"
++    peer=(label=unconfined),
++
++# The daemon watches the polkit authority so cached authorization
++# decisions are dropped when it changes
++dbus (receive)
++    bus=system
++    path=/org/freedesktop/PolicyKit1/Authority
++    interface=org.freedesktop.PolicyKit1.Authority
++    member=Changed
++    peer=(label=unconfined),
++
++# Receive API calls from any peer. The clients are confined snap apps
++# (the session shell, control-center) and unconfined admin tools
++# (boltctl outside the snap), so these rules must not constrain the
++# peer label.
++dbus (receive)
++    bus=system
++    path=/org/freedesktop/bolt{,/**}
++    interface=org.freedesktop.bolt1.{Manager,Domain,Device,Power},
++dbus (receive)
++    bus=system
++    path=/org/freedesktop/bolt{,/**}
++    interface=org.freedesktop.DBus.Properties,
++dbus (receive)
++    bus=system
++    path=/org/freedesktop/bolt{,/**}
++    interface=org.freedesktop.DBus.ObjectManager,
++dbus (receive)
++    bus=system
++    path=/org/freedesktop/bolt{,/**}
++    interface=org.freedesktop.DBus.Introspectable
++    member=Introspect,
++dbus (receive)
++    bus=system
++    path=/org/freedesktop/bolt{,/**}
++    interface=org.freedesktop.DBus.Peer
++    member=Ping,
++
++# Replies and emitted signals (DeviceAdded, DeviceRemoved, DomainAdded,
++# DomainRemoved, PropertiesChanged) go to peers of any label, including
++# confined snap clients
++dbus (send)
++    bus=system
++    path=/org/freedesktop/bolt{,/**},
++dbus (send)
++    bus=system
++    path=/org/freedesktop/bolt{,/**}
++    interface=org.freedesktop.DBus*,
++
++# The daemon's own state: the enrolled-device store. On this image the
++# snap binds $SNAP_COMMON here with a layout, since snap-confine
++# builds snap mount namespaces from the base rootfs (which has no
++# /var/lib/boltd) plus a fixed whitelist of host mounts.
++/var/lib/boltd/ r,
++/var/lib/boltd/** rwkl,
++
++# The baked unit created /run/boltd via RuntimeDirectory; under snap
++# confinement the daemon creates it itself (it runs as root). bolt
++# keeps transient power-guard state there.
++/run/boltd/ rwkl,
++/run/boltd/** rwkl,
++
++# Machine identification (bolt reads the DMI id for device records)
++/sys/class/dmi/id/ r,
++/sys/class/dmi/id/** r,
++
++# Thunderbolt devices are pure sysfs: enumeration, device
++# authorization (authorized attribute), NVM firmware update state and
++# force power are all read/write attribute access under the thunderbolt
++# bus. No device nodes are involved, so AppArmor path mediation (not a
++# device cgroup) is what governs this.
++#
++# The entries under /sys/bus/thunderbolt/devices are symlinks into
++# /sys/devices (e.g. /sys/bus/thunderbolt/devices/0-1 resolves to
++# /sys/devices/pci…/…/domain0/0-1), and AppArmor mediates on the
++# resolved path, so writes must be granted under /sys/devices below or
++# authorizing a device is denied on real hardware.
++/sys/bus/thunderbolt/ r,
++/sys/bus/thunderbolt/** rwkl,
++
++# Writes land on the resolved paths: the authorized, key, security and
++# bootacl attributes of each thunderbolt domain and of the devices
++# hanging off it. The ** prefix keeps PCI (hex) addressing schemes out
++# of the rule.
++/sys/devices/**/domain[0-9]*/** rw,
++
++# The force-power attribute is exposed through the WMI bus, which
++# resolves elsewhere under /sys/devices; bolt writes 1/0 there to
++# power the controller up when nothing is connected.
++/sys/devices/**/wmi_bus/**/force_power rw,
++
++# Enumeration through sysfs and udev (libudev)
++/sys/bus/ r,
++/sys/bus/** r,
++/sys/class/ r,
++/sys/class/** r,
++/sys/devices/ r,
++/sys/devices/** r,
++/run/udev/ r,
++/run/udev/data/ r,
++/run/udev/data/** r,
++/run/udev/control rw,
++
++# libudev monitors udev events for thunderbolt hotplug
++network netlink raw,
++`
++
++const boltConnectedSlotAppArmor = `
++# Allow connected clients to interact with the bolt service.
++
++dbus (receive, send)
++    bus=system
++    path=/org/freedesktop/bolt{,/**}
++    interface=org.freedesktop.bolt1.{Manager,Domain,Device,Power}
++    peer=(label=###PLUG_SECURITY_TAGS###),
++
++dbus (receive, send)
++    bus=system
++    path=/org/freedesktop/bolt{,/**}
++    interface=org.freedesktop.DBus.Properties
++    peer=(label=###PLUG_SECURITY_TAGS###),
++
++dbus (receive, send)
++    bus=system
++    path=/org/freedesktop/bolt{,/**}
++    interface=org.freedesktop.DBus.ObjectManager
++    peer=(label=###PLUG_SECURITY_TAGS###),
++
++# Allow clients to introspect the service
++dbus (receive)
++    bus=system
++    path=/org/freedesktop/bolt{,/**}
++    interface=org.freedesktop.DBus.Introspectable
++    member=Introspect
++    peer=(label=###PLUG_SECURITY_TAGS###),
++`
++
++const boltConnectedPlugAppArmor = `
++# Description: Allow using the bolt thunderbolt service. This gives
++# access to device enumeration and management (subject to polkit
++# authorization on the service side).
++
++#include <abstractions/dbus-strict>
++
++dbus (send)
++    bus=system
++    path=/org/freedesktop/bolt{,/**}
++    interface=org.freedesktop.DBus.Peer
++    member=Ping
++    peer=(label=###SLOT_SECURITY_TAGS###),
++dbus (receive, send)
++    bus=system
++    path=/org/freedesktop/bolt{,/**}
++    interface=org.freedesktop.DBus.Properties
++    peer=(label=###SLOT_SECURITY_TAGS###),
++# do not use peer=(label=unconfined) here since this is DBus activated
++dbus (send)
++    bus=system
++    path=/org/freedesktop/bolt{,/**}
++    interface=org.freedesktop.DBus.Properties
++    member="Get{,All}",
++dbus (send)
++    bus=system
++    path=/org/freedesktop/bolt{,/**}
++    interface=org.freedesktop.DBus.ObjectManager
++    peer=(label=###SLOT_SECURITY_TAGS###),
++
++# Allow access to the bolt Manager, Domain, Device and Power APIs
++dbus (send)
++    bus=system
++    path=/org/freedesktop/bolt{,/**}
++    interface=org.freedesktop.bolt1.{Manager,Domain,Device,Power}
++    peer=(label=###SLOT_SECURITY_TAGS###),
++
++# Receive signals emitted by the daemon (DeviceAdded, DeviceRemoved,
++# DomainAdded, DomainRemoved) and the object manager interfaces
++dbus (receive)
++    bus=system
++    path=/org/freedesktop/bolt{,/**}
++    interface=org.freedesktop.bolt1.{Manager,Domain,Device,Power}
++    peer=(label=###SLOT_SECURITY_TAGS###),
++dbus (receive)
++    bus=system
++    path=/org/freedesktop/bolt{,/**}
++    interface=org.freedesktop.DBus.Properties
++    member=PropertiesChanged
++    peer=(label=###SLOT_SECURITY_TAGS###),
++dbus (receive)
++    bus=system
++    path=/org/freedesktop/bolt{,/**}
++    interface=org.freedesktop.DBus.ObjectManager
++    peer=(label=###SLOT_SECURITY_TAGS###),
++
++# Allow clients to introspect the service
++# do not use peer=(label=unconfined) here since this is DBus activated
++dbus (send)
++    bus=system
++    path=/org/freedesktop/bolt{,/**}
++    interface=org.freedesktop.DBus.Introspectable
++    member=Introspect,
++`
++
++// libudev opens a netlink kobject-uevent socket to monitor thunderbolt
++// hotplug events. The default seccomp template allows no socket() at
++// all beyond its explicit list and does not include bind(), so both the
++// socket() and bind() calls the udev monitor makes need explicit
++// entries (the udisks2 slot snippet is the precedent).
++const boltPermanentSlotSecComp = `
++# libudev
++bind
++socket AF_NETLINK - NETLINK_KOBJECT_UEVENT
++`
++
++type boltInterface struct {
++	commonInterface
++}
++
++func (iface *boltInterface) SecCompPermanentSlot(spec *seccomp.Specification, slot *snap.SlotInfo) error {
++	spec.AddSnippet(boltPermanentSlotSecComp)
++	return nil
++}
++
++func (iface *boltInterface) AppArmorPermanentSlot(spec *apparmor.Specification, slot *snap.SlotInfo) error {
++	if !implicitSystemPermanentSlot(slot) {
++		spec.AddSnippet(boltPermanentSlotAppArmor)
++	}
++	return nil
++}
++
++func (iface *boltInterface) AppArmorConnectedSlot(spec *apparmor.Specification, plug *interfaces.ConnectedPlug, slot *interfaces.ConnectedSlot) error {
++	if !implicitSystemConnectedSlot(slot) {
++		old := "###PLUG_SECURITY_TAGS###"
++		new := plug.LabelExpression()
++		snippet := strings.Replace(boltConnectedSlotAppArmor, old, new, -1)
++		spec.AddSnippet(snippet)
++	}
++	return nil
++}
++
++func (iface *boltInterface) AppArmorConnectedPlug(spec *apparmor.Specification, plug *interfaces.ConnectedPlug, slot *interfaces.ConnectedSlot) error {
++	old := "###SLOT_SECURITY_TAGS###"
++	var new string
++	if implicitSystemConnectedSlot(slot) {
++		new = "unconfined"
++	} else {
++		new = slot.LabelExpression()
++	}
++	snippet := strings.Replace(boltConnectedPlugAppArmor, old, new, -1)
++	spec.AddSnippet(snippet)
++	return nil
++}
++
++func (iface *boltInterface) AutoConnect(*snap.PlugInfo, *snap.SlotInfo) bool {
++	// allow what declarations allowed
++	return true
++}
++
++func init() {
++	registerIface(&boltInterface{commonInterface: commonInterface{
++		name:                 "bolt",
++		summary:              boltSummary,
++		baseDeclarationSlots: boltBaseDeclarationSlots,
++	}})
++}
+diff --git a/interfaces/builtin/fprintd.go b/interfaces/builtin/fprintd.go
+new file mode 100644
+index 0000000000..67f5a5b2ab
+--- /dev/null
++++ b/interfaces/builtin/fprintd.go
+@@ -0,0 +1,332 @@
++// -*- Mode: Go; indent-tabs-mode: t -*-
++
++/*
++ * Copyright (C) 2026 Canonical Ltd
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 3 as
++ * published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ *
++ */
++
++package builtin
++
++import (
++	"strings"
++
++	"github.com/snapcore/snapd/interfaces"
++	"github.com/snapcore/snapd/interfaces/apparmor"
++	"github.com/snapcore/snapd/interfaces/seccomp"
++	"github.com/snapcore/snapd/snap"
++)
++
++// The fprintd interface supports running fprintd (net.reactivated.Fprint)
++// as a strictly-confined provider snap: the slot side is the daemon
++// recipe (D-Bus receive rules, its fingerprint storage directory, and
++// the reader device access libfprint enumerates through udev/sysfs), the
++// plug side is the client recipe for fprintd consumers (the greeter and
++// lock screen shell, the control-center enrollment UI, and the fprintd
++// command-line clients).
++//
++// The daemon runs as root (the fat base never had an fprintd user; its
++// unit and D-Bus service entry both run it as root) and authorizes
++// privileged operations via polkit, for which the snap carries the
++// built-in polkit plug.
++const fprintdSummary = `allows operating as or interacting with the fprintd fingerprint service`
++
++const fprintdBaseDeclarationSlots = `
++  fprintd:
++    allow-installation:
++      slot-snap-type:
++        - app
++    deny-connection:
++      on-classic: false
++    deny-auto-connection: true
++`
++
++// The daemon (slot-side) recipe: peer-less D-Bus receive rules so
++// confined clients (the session snap's shell and control-center) and
++// unconfined callers (PAM modules, admin tools) can both call the API,
++// the /var/lib/fprint print storage, and the reader device nodes and
++// enumeration paths libfprint reads through libudev/libusb/libgudev.
++const fprintdPermanentSlotAppArmor = `
++# Description: Allow operating as the fprintd fingerprint daemon. This
++# gives privileged access to fingerprint reader devices and to the
++# enrolled fingerprint data store.
++
++#include <abstractions/dbus-strict>
++
++# Allow binding and owning the service's connection name
++dbus (bind)
++    bus=system
++    name="net.reactivated.Fprint",
++dbus (send)
++    bus=system
++    path=/org/freedesktop/DBus
++    interface=org.freedesktop.DBus
++    member="{Request,Release}Name"
++    peer=(name=org.freedesktop.DBus, label=unconfined),
++
++# The daemon identifies callers (uid/pid) to authorize privileged
++# operations via polkit
++dbus (send)
++    bus=system
++    path=/org/freedesktop/DBus
++    interface=org.freedesktop.DBus
++    member="GetConnectionUnix{ProcessID,User}"
++    peer=(label=unconfined),
++
++# The daemon watches the polkit authority so cached authorization
++# decisions are dropped when it changes
++dbus (receive)
++    bus=system
++    path=/org/freedesktop/PolicyKit1/Authority
++    interface=org.freedesktop.PolicyKit1.Authority
++    member=Changed
++    peer=(label=unconfined),
++
++# Receive API calls from any peer. The clients are confined snap apps
++# (the session shell, control-center), the host PAM module (inside the
++# gdm profile) and unconfined admin tools, so these rules must not
++# constrain the peer label.
++dbus (receive)
++    bus=system
++    path=/net/reactivated/Fprint{,/Manager,/Device/*}
++    interface=net.reactivated.Fprint{.Manager,.Device},
++dbus (receive)
++    bus=system
++    path=/net/reactivated/Fprint{,/Manager,/Device/*}
++    interface=org.freedesktop.DBus.Properties,
++dbus (receive)
++    bus=system
++    path=/net/reactivated/Fprint{,/Manager,/Device/*}
++    interface=org.freedesktop.DBus.ObjectManager,
++dbus (receive)
++    bus=system
++    path=/net/reactivated/Fprint{,/Manager,/Device/*}
++    interface=org.freedesktop.DBus.Introspectable
++    member=Introspect,
++dbus (receive)
++    bus=system
++    path=/net/reactivated/Fprint{,/Manager,/Device/*}
++    interface=org.freedesktop.DBus.Peer
++    member=Ping,
++
++# Replies and emitted signals (VerifyStatus, EnrollStatus,
++# VerifyFingerSelected, PropertiesChanged) go to peers of any label,
++# including confined snap clients
++dbus (send)
++    bus=system
++    path=/net/reactivated/Fprint{,/Manager,/Device/*},
++dbus (send)
++    bus=system
++    path=/net/reactivated/Fprint{,/Manager,/Device/*}
++    interface=org.freedesktop.DBus*,
++
++# The daemon installs a sleep-delay inhibitor on logind so an
++# enrollment is not interrupted by suspend
++# (do not use peer=(label=unconfined) here since this is DBus activated)
++dbus (send)
++    bus=system
++    path=/org/freedesktop/login1
++    interface=org.freedesktop.login1.Manager
++    member=Inhibit,
++
++# The daemon's own state: the enrolled fingerprint data store. On this
++# image the snap binds $SNAP_COMMON here with a layout, since
++# snap-confine builds snap mount namespaces from the base rootfs (which
++# has no /var/lib/fprint) plus a fixed whitelist of host mounts.
++/var/lib/fprint/ r,
++/var/lib/fprint/** rwkl,
++
++# Fingerprint reader device nodes. libfprint talks to readers through
++# usbfs (libusb/libgusb), HID raw devices, SPI devices and the ChromeOS
++# EC fingerprint device (the same set the fprintd systemd unit's
++# DeviceAllow entries cover).
++/dev/bus/usb/ r,
++/dev/bus/usb/** rw,
++/dev/hidraw* rw,
++/dev/spidev* rw,
++/dev/cros_fp rw,
++
++# Reader enumeration through udev and sysfs (libudev, libgusb)
++/run/udev/ r,
++/run/udev/data/ r,
++/run/udev/data/** r,
++/run/udev/control rw,
++/sys/bus/ r,
++/sys/bus/** r,
++/sys/class/ r,
++/sys/class/** r,
++/sys/devices/ r,
++/sys/devices/** r,
++
++# libudev monitors udev events for reader hotplug
++network netlink raw,
++`
++
++const fprintdConnectedSlotAppArmor = `
++# Allow connected clients to interact with the fprintd service.
++
++dbus (receive, send)
++    bus=system
++    path=/net/reactivated/Fprint{,/Manager,/Device/*}
++    interface=net.reactivated.Fprint{.Manager,.Device}
++    peer=(label=###PLUG_SECURITY_TAGS###),
++
++dbus (receive, send)
++    bus=system
++    path=/net/reactivated/Fprint{,/Manager,/Device/*}
++    interface=org.freedesktop.DBus.Properties
++    peer=(label=###PLUG_SECURITY_TAGS###),
++
++dbus (receive, send)
++    bus=system
++    path=/net/reactivated/Fprint{,/Manager,/Device/*}
++    interface=org.freedesktop.DBus.ObjectManager
++    peer=(label=###PLUG_SECURITY_TAGS###),
++
++# Allow clients to introspect the service
++dbus (receive)
++    bus=system
++    path=/net/reactivated/Fprint{,/Manager,/Device/*}
++    interface=org.freedesktop.DBus.Introspectable
++    member=Introspect
++    peer=(label=###PLUG_SECURITY_TAGS###),
++`
++
++const fprintdConnectedPlugAppArmor = `
++# Description: Allow using the fprintd fingerprint service. This gives
++# access to fingerprint reader claiming, enrollment and verification
++# (subject to polkit authorization on the service side).
++
++#include <abstractions/dbus-strict>
++
++dbus (send)
++    bus=system
++    path=/net/reactivated/Fprint{,/Manager,/Device/*}
++    interface=org.freedesktop.DBus.Peer
++    member=Ping
++    peer=(label=###SLOT_SECURITY_TAGS###),
++dbus (receive, send)
++    bus=system
++    path=/net/reactivated/Fprint{,/Manager,/Device/*}
++    interface=org.freedesktop.DBus.Properties
++    peer=(label=###SLOT_SECURITY_TAGS###),
++# do not use peer=(label=unconfined) here since this is DBus activated
++dbus (send)
++    bus=system
++    path=/net/reactivated/Fprint{,/Manager,/Device/*}
++    interface=org.freedesktop.DBus.Properties
++    member="Get{,All}",
++dbus (send)
++    bus=system
++    path=/net/reactivated/Fprint{,/Manager,/Device/*}
++    interface=org.freedesktop.DBus.ObjectManager
++    peer=(label=###SLOT_SECURITY_TAGS###),
++
++# Allow access to the fprintd Manager and Device APIs
++dbus (send)
++    bus=system
++    path=/net/reactivated/Fprint/Manager
++    interface=net.reactivated.Fprint.Manager
++    peer=(label=###SLOT_SECURITY_TAGS###),
++dbus (send)
++    bus=system
++    path=/net/reactivated/Fprint/Device/*
++    interface=net.reactivated.Fprint.Device
++    peer=(label=###SLOT_SECURITY_TAGS###),
++
++# Receive status signals emitted by the daemon (VerifyStatus,
++# EnrollStatus, VerifyFingerSelected)
++dbus (receive)
++    bus=system
++    path=/net/reactivated/Fprint/Device/*
++    interface=net.reactivated.Fprint.Device
++    peer=(label=###SLOT_SECURITY_TAGS###),
++dbus (receive)
++    bus=system
++    path=/net/reactivated/Fprint{,/Manager,/Device/*}
++    interface=org.freedesktop.DBus.Properties
++    member=PropertiesChanged
++    peer=(label=###SLOT_SECURITY_TAGS###),
++
++# Allow clients to introspect the service
++# do not use peer=(label=unconfined) here since this is DBus activated
++dbus (send)
++    bus=system
++    path=/net/reactivated/Fprint{,/Manager,/Device/*}
++    interface=org.freedesktop.DBus.Introspectable
++    member=Introspect,
++`
++
++// libudev opens a netlink kobject-uevent socket to monitor reader
++// hotplug events. The default seccomp template allows no socket() at
++// all beyond its explicit list and does not include bind(), so both the
++// socket() and bind() calls the udev monitor makes need explicit
++// entries (the udisks2 slot snippet is the precedent).
++const fprintdPermanentSlotSecComp = `
++# libudev
++bind
++socket AF_NETLINK - NETLINK_KOBJECT_UEVENT
++`
++
++type fprintdInterface struct {
++	commonInterface
++}
++
++func (iface *fprintdInterface) SecCompPermanentSlot(spec *seccomp.Specification, slot *snap.SlotInfo) error {
++	spec.AddSnippet(fprintdPermanentSlotSecComp)
++	return nil
++}
++
++func (iface *fprintdInterface) AppArmorPermanentSlot(spec *apparmor.Specification, slot *snap.SlotInfo) error {
++	if !implicitSystemPermanentSlot(slot) {
++		spec.AddSnippet(fprintdPermanentSlotAppArmor)
++	}
++	return nil
++}
++
++func (iface *fprintdInterface) AppArmorConnectedSlot(spec *apparmor.Specification, plug *interfaces.ConnectedPlug, slot *interfaces.ConnectedSlot) error {
++	if !implicitSystemConnectedSlot(slot) {
++		old := "###PLUG_SECURITY_TAGS###"
++		new := plug.LabelExpression()
++		snippet := strings.Replace(fprintdConnectedSlotAppArmor, old, new, -1)
++		spec.AddSnippet(snippet)
++	}
++	return nil
++}
++
++func (iface *fprintdInterface) AppArmorConnectedPlug(spec *apparmor.Specification, plug *interfaces.ConnectedPlug, slot *interfaces.ConnectedSlot) error {
++	old := "###SLOT_SECURITY_TAGS###"
++	var new string
++	if implicitSystemConnectedSlot(slot) {
++		new = "unconfined"
++	} else {
++		new = slot.LabelExpression()
++	}
++	snippet := strings.Replace(fprintdConnectedPlugAppArmor, old, new, -1)
++	spec.AddSnippet(snippet)
++	return nil
++}
++
++func (iface *fprintdInterface) AutoConnect(*snap.PlugInfo, *snap.SlotInfo) bool {
++	// allow what declarations allowed
++	return true
++}
++
++func init() {
++	registerIface(&fprintdInterface{commonInterface: commonInterface{
++		name:                 "fprintd",
++		summary:              fprintdSummary,
++		baseDeclarationSlots: fprintdBaseDeclarationSlots,
++	}})
++}
+diff --git a/interfaces/builtin/fuse_device.go b/interfaces/builtin/fuse_device.go
+new file mode 100644
+index 0000000000..d061ec7a09
+--- /dev/null
++++ b/interfaces/builtin/fuse_device.go
+@@ -0,0 +1,99 @@
++// -*- Mode: Go; indent-tabs-mode: t -*-
++
++/*
++ * Copyright (C) 2026 Canonical Ltd
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 3 as
++ * published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ *
++ */
++
++package builtin
++
++const fuseDeviceSummary = `allows restricted access to the FUSE device without real CAP_SYS_ADMIN`
++
++const fuseDeviceBaseDeclarationSlots = `
++  fuse-device:
++    allow-installation:
++      slot-snap-type:
++        - core
++    deny-auto-connection: true
++`
++
++const fuseDeviceConnectedPlugAppArmor = `
++# Description: Can open the FUSE kernel device and connect to a
++# privileged mount broker to obtain a live FUSE session fd. Unlike
++# fuse-support, this interface does NOT grant real CAP_SYS_ADMIN and
++# does NOT allow the plugging snap to call mount(2) with a real chance
++# of success; a scoped mount rule is included below only so that a
++# mount(2) attempt fails with EPERM (from the kernel's capability check)
++# rather than EACCES (from AppArmor's own default-deny mediation), which
++# is required for libfuse's fusermount3 fallback path to be invoked at
++# all. See notes/resume2.txt section 3 for the full rationale.
++
++# Allow communicating with fuse kernel driver
++# https://www.kernel.org/doc/Documentation/filesystems/fuse.txt
++/dev/fuse rw,
++
++# Allow connecting to the privileged FUSE mount broker's UNIX socket.
++# The broker performs the actual mount(2)/umount(2) as real root and
++# hands back a live FUSE communication fd via SCM_RIGHTS.
++/run/xdg-fuse-broker.sock rw,
++
++# Allow mounting the xdg-document-portal FUSE filesystem at the plain,
++# global /run/user/<uid>/doc -- not the per-snap remapped runtime dir --
++# because that's the one location snapd's own tooling (cmd_run.go's
++# desktop-launch check, and the "desktop" interface's AppArmor
++# bind-mount rule) hardcodes for every other snap to find the document
++# portal. The plugging snap's own XDG_RUNTIME_DIR is overridden back to
++# the real, unprivatized value for this reason (see
++# ubuntu-desktop-session-snap's xdg-document-portal app "environment:").
++#
++# This rule intentionally is not paired with a grant of the sys_admin
++# capability: the plugging snap's mount(2) call will still fail (no real
++# CAP_SYS_ADMIN in its credentials), but it will fail with EPERM instead
++# of EACCES, which is what causes libfuse to fall back to invoking
++# fusermount3 (replaced, for this app, by a shim that talks to the
++# broker instead of using a setuid helper).
++mount fstype=fuse.* options=(rw,nosuid,nodev) ** -> /run/user/[0-9]*/doc/,
++mount fstype=fuse.* options=(rw,nosuid,nodev) ** -> /run/user/[0-9]*/doc/**,
++
++# libfuse creates the mountpoint directory itself before attempting the
++# mount(2) call above, so it also needs plain create/write access to it
++# (independent of the mount rule, which only governs the mount(2)
++# syscall itself).
++owner /run/user/[0-9]*/doc/ rw,
++
++# Explicitly deny reads to /etc/fuse.conf. We do this to ensure that
++# the safe defaults of fuse are used (which are enforced by our mount
++# rules) and not system-specific options from /etc/fuse.conf that
++# may conflict with our mount rules.
++deny /etc/fuse.conf r,
++
++# Allow read access to the fuse filesystem
++/sys/fs/fuse/ r,
++/sys/fs/fuse/** r,
++`
++
++var fuseDeviceConnectedPlugUDev = []string{`KERNEL=="fuse"`}
++
++func init() {
++	registerIface(&commonInterface{
++		name:                  "fuse-device",
++		summary:               fuseDeviceSummary,
++		implicitOnCore:        true,
++		implicitOnClassic:     false,
++		baseDeclarationSlots:  fuseDeviceBaseDeclarationSlots,
++		connectedPlugAppArmor: fuseDeviceConnectedPlugAppArmor,
++		connectedPlugUDev:     fuseDeviceConnectedPlugUDev,
++	})
++}
+diff --git a/interfaces/builtin/gdm.go b/interfaces/builtin/gdm.go
+new file mode 100644
+index 0000000000..7252d4e05c
+--- /dev/null
++++ b/interfaces/builtin/gdm.go
+@@ -0,0 +1,80 @@
++// -*- Mode: Go; indent-tabs-mode: t -*-
++
++/*
++ * Copyright (C) 2026 Canonical Ltd
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 3 as
++ * published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ *
++ */
++
++package builtin
++
++const gdmSummary = `allows opening a session with the GDM display manager`
++
++const gdmBaseDeclarationSlots = `
++  gdm:
++    allow-installation:
++      slot-snap-type:
++        - core
++    deny-auto-connection: true
++`
++
++// The first-boot wizard backend (provd) opens the user's desktop session
++// through GDM at the end of the initial-setup run. It calls
++// Manager.OpenSession on the system bus, which returns the address of a
++// private per-session bus served by gdm itself (sockets under
++// /run/gdm3/dbus, mode 0666, access filtered by GDM against the
++// session's allowed user); the wizard then talks UserVerifier/Greeter on
++// that private bus. The private bus is a plain GDBusServer inside the
++// gdm process, so D-Bus mediation there is only the socket access
++// itself - there is no bus daemon policing message flows on it. This is
++// the same socket the desktop interface already grants for the
++// reauthentication channel.
++const gdmConnectedPlugAppArmor = `
++#include <abstractions/dbus-strict>
++
++# Open the session: returns the private per-session bus address
++dbus (send)
++    bus=system
++    path=/org/gnome/DisplayManager/Manager
++    interface=org.gnome.DisplayManager.Manager
++    member=OpenSession
++    peer=(label=gdm),
++
++# Property and introspection traffic on the Manager object
++dbus (send)
++    bus=system
++    path=/org/gnome/DisplayManager/Manager
++    interface=org.freedesktop.DBus.Properties
++    member={Get,GetAll}
++    peer=(label=gdm),
++dbus (send)
++    bus=system
++    path=/org/gnome/DisplayManager/Manager
++    interface=org.freedesktop.DBus.Introspectable
++    member=Introspect
++    peer=(label=gdm),
++
++# GDM's private per-session bus (address returned by OpenSession)
++/run/gdm3/dbus/dbus-* rw,
++`
++
++func init() {
++	registerIface(&commonInterface{
++		name:                  "gdm",
++		summary:               gdmSummary,
++		implicitOnCore:        true,
++		baseDeclarationSlots:  gdmBaseDeclarationSlots,
++		connectedPlugAppArmor: gdmConnectedPlugAppArmor,
++	})
++}
+diff --git a/interfaces/builtin/gdm_session_control.go b/interfaces/builtin/gdm_session_control.go
+new file mode 100644
+index 0000000000..25c261c91a
+--- /dev/null
++++ b/interfaces/builtin/gdm_session_control.go
+@@ -0,0 +1,52 @@
++// -*- Mode: Go; indent-tabs-mode: t -*-
++
++/*
++ * Copyright (C) 2026 Canonical Ltd
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 3 as
++ * published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ *
++ */
++
++package builtin
++
++const gdmSessionControlSummary = `allows GNOME Shell to open a greeter session with GDM`
++
++const gdmSessionControlBaseDeclarationSlots = `
++  gdm-session-control:
++    allow-installation:
++      slot-snap-type:
++        - core
++    deny-auto-connection: true
++`
++
++const gdmSessionControlConnectedPlugAppArmor = `
++#include <abstractions/dbus-strict>
++
++# Allow GNOME Shell to open its greeter session with the confined GDM service.
++dbus (send)
++    bus=system
++    path=/org/gnome/DisplayManager/Manager
++    interface=org.gnome.DisplayManager.Manager
++    member=OpenSession
++    peer=(label=gdm),
++`
++
++func init() {
++	registerIface(&commonInterface{
++		name:                  "gdm-session-control",
++		summary:               gdmSessionControlSummary,
++		implicitOnCore:        true,
++		baseDeclarationSlots:  gdmSessionControlBaseDeclarationSlots,
++		connectedPlugAppArmor: gdmSessionControlConnectedPlugAppArmor,
++	})
++}
+diff --git a/interfaces/builtin/geoclue.go b/interfaces/builtin/geoclue.go
+new file mode 100644
+index 0000000000..0f0c036c19
+--- /dev/null
++++ b/interfaces/builtin/geoclue.go
+@@ -0,0 +1,368 @@
++// -*- Mode: Go; indent-tabs-mode: t -*-
++
++/*
++ * Copyright (C) 2026 Canonical Ltd
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 3 as
++ * published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ *
++ */
++
++package builtin
++
++import (
++	"strings"
++
++	"github.com/snapcore/snapd/interfaces"
++	"github.com/snapcore/snapd/interfaces/apparmor"
++	"github.com/snapcore/snapd/interfaces/seccomp"
++	"github.com/snapcore/snapd/snap"
++)
++
++// The geoclue interface supports running geoclue (org.freedesktop.GeoClue2)
++// as a strictly-confined provider snap: the slot side is the daemon
++// recipe (D-Bus receive rules for the location API, sends into the
++// session agents it authorizes location requests through, and the
++// data-source access: wpa_supplicant for WiFi APs, ModemManager for
++// modem GPS, Avahi for network NMEA, and the plain network sockets the
++// NMEA listener and GeoIP lookups use), the plug side is the client
++// recipe for geoclue consumers (the session shell, which is also the
++// location agent, the settings-daemon timezone lookup, and libgeoclue
++// apps in the content snap).
++//
++// The daemon runs as root under snap confinement (snapd's dbus
++// activation entries hardcode User=root; the fat base ran it as the
++// geoclue user, uid 203, which the desktop variant still bakes). All
++// data-source access is mediated by this policy either way. geoclue
++// has no polkit actions of its own, so the snap carries no polkit
++// plug (ModemManager's own polkit actions would be the MM side's
++// business).
++const geoclueSummary = `allows operating as or interacting with the geoclue location service`
++
++const geoclueBaseDeclarationSlots = `
++  geoclue:
++    allow-installation:
++      slot-snap-type:
++        - app
++    deny-connection:
++      on-classic: false
++    deny-auto-connection: true
++`
++
++// The daemon (slot-side) recipe: peer-less D-Bus receive rules for the
++// location API, peer-less sends into the session agents (confined snap
++// apps) and the data sources, the shipped config, and the network
++// access the sources use.
++const geocluePermanentSlotAppArmor = `
++# Description: Allow operating as the geoclue location daemon. This
++# gives access to the location data sources (WiFi AP enumeration via
++# wpa_supplicant, modem GPS via ModemManager, network NMEA via Avahi
++# and a UDP listener, GeoIP lookups over HTTP) and to the agent API of
++# the session's location agents.
++
++#include <abstractions/dbus-strict>
++
++# Allow binding and owning the service's connection name
++dbus (bind)
++    bus=system
++    name="org.freedesktop.GeoClue2",
++dbus (send)
++    bus=system
++    path=/org/freedesktop/DBus
++    interface=org.freedesktop.DBus
++    member="{Request,Release}Name"
++    peer=(name=org.freedesktop.DBus, label=unconfined),
++
++# The daemon identifies callers (uid/pid and desktop id) to authorize
++# location requests
++dbus (send)
++    bus=system
++    path=/org/freedesktop/DBus
++    interface=org.freedesktop.DBus
++    member="GetConnectionUnix{ProcessID,User}"
++    peer=(label=unconfined),
++
++# Receive API calls from any peer. The clients are confined snap apps
++# (the session shell, the settings daemon) and libgeoclue apps, so
++# these rules must not constrain the peer label.
++dbus (receive)
++    bus=system
++    path=/org/freedesktop/GeoClue2{,/**}
++    interface=org.freedesktop.GeoClue2.{Manager,Client,Location},
++dbus (receive)
++    bus=system
++    path=/org/freedesktop/GeoClue2{,/**}
++    interface=org.freedesktop.DBus.Properties,
++dbus (receive)
++    bus=system
++    path=/org/freedesktop/GeoClue2{,/**}
++    interface=org.freedesktop.DBus.Introspectable
++    member=Introspect,
++dbus (receive)
++    bus=system
++    path=/org/freedesktop/GeoClue2{,/**}
++    interface=org.freedesktop.DBus.Peer
++    member=Ping,
++
++# Replies and emitted signals (LocationUpdated, NotifyActiveChange,
++# PropertiesChanged) go to peers of any label, including confined snap
++# clients
++dbus (send)
++    bus=system
++    path=/org/freedesktop/GeoClue2{,/**},
++dbus (send)
++    bus=system
++    path=/org/freedesktop/GeoClue2{,/**}
++    interface=org.freedesktop.DBus*,
++
++# Calls into the session's location agents (Authorize and the agent
++# client API). The agents are confined snap apps (the shell exports
++# /org/freedesktop/GeoClue2/Agent), so these rules must not constrain
++# the peer label; the agents' own profiles carry the matching receive
++# rules via the connected plug.
++dbus (send)
++    bus=system
++    path=/org/freedesktop/GeoClue2/Agent
++    interface=org.freedesktop.GeoClue2.Agent,
++dbus (send)
++    bus=system
++    path=/org/freedesktop/GeoClue2/Agent
++    interface=org.freedesktop.DBus.Properties,
++
++# WiFi data source: enumerate APs and trigger scans through
++# wpa_supplicant (the same sends the fat base's dbus policy granted
++# the geoclue user). wpa_supplicant may live in another snap
++# (network-manager), so these rules must not constrain the peer label.
++dbus (send)
++    bus=system
++    path=/fi/w1/wpa_supplicant1{,/**}
++    interface=org.freedesktop.DBus.Properties
++    member="{Get,GetAll}",
++dbus (send)
++    bus=system
++    path=/fi/w1/wpa_supplicant1{,/**}
++    interface=org.freedesktop.DBus.Introspectable
++    member=Introspect,
++dbus (send)
++    bus=system
++    path=/fi/w1/wpa_supplicant1{,/**}
++    interface=fi.w1.wpa_supplicant1.{Interface,BSS}
++    member=Scan,
++
++# Modem data sources (3g/cdma/modem-gps): enumerate modems and read
++# their location through ModemManager (polkit on the ModemManager side
++# governs the privileged bits). ModemManager may live in another snap,
++# so these rules must not constrain the peer label.
++dbus (send)
++    bus=system
++    path=/org/freedesktop/ModemManager1{,/**}
++    interface=org.freedesktop.ModemManager1.*,
++dbus (send)
++    bus=system
++    path=/org/freedesktop/ModemManager1{,/**}
++    interface=org.freedesktop.DBus.Properties
++    member="{Get,GetAll}",
++# modem location updates arrive as signals
++dbus (receive)
++    bus=system
++    path=/org/freedesktop/ModemManager1/Modem/*
++    interface=org.freedesktop.ModemManager1.Modem.Location,
++dbus (receive)
++    bus=system
++    path=/org/freedesktop/ModemManager1/Modem/*
++    interface=org.freedesktop.DBus.Properties
++    member=PropertiesChanged,
++
++# Network NMEA data source: service discovery through Avahi. The
++# browser objects live on Avahi's unique connection, so these rules
++# must not constrain the peer label either.
++dbus (send)
++    bus=system
++    path=/**
++    interface=org.freedesktop.Avahi.*,
++dbus (receive)
++    bus=system
++    interface=org.freedesktop.Avahi.*,
++
++# The daemon's config. The snap binds its own staged /etc/geoclue
++# (geoclue.conf + conf.d/ drop-ins) over this path with a layout, since
++# snap-confine builds snap mount namespaces from the base rootfs (which
++# has no /etc/geoclue) plus a fixed whitelist of host mounts. The
++# optional static-source file /etc/geolocation is granted but need not
++# exist (absent on this image, as on the fat base).
++/etc/geoclue/ r,
++/etc/geoclue/** r,
++/etc/geolocation r,
++
++# Network access for the location sources: the NMEA UDP listener
++# (bind + multicast membership), GeoIP lookups over HTTP(S) (libsoup)
++# and DNS.
++network inet stream,
++network inet6 stream,
++network inet dgram,
++network inet6 dgram,
++`
++
++const geoclueConnectedSlotAppArmor = `
++# Allow connected clients to interact with the geoclue service.
++
++dbus (receive, send)
++    bus=system
++    path=/org/freedesktop/GeoClue2{,/**}
++    interface=org.freedesktop.GeoClue2.{Manager,Client,Location}
++    peer=(label=###PLUG_SECURITY_TAGS###),
++
++dbus (receive, send)
++    bus=system
++    path=/org/freedesktop/GeoClue2{,/**}
++    interface=org.freedesktop.DBus.Properties
++    peer=(label=###PLUG_SECURITY_TAGS###),
++
++# Allow clients to introspect the service
++dbus (receive)
++    bus=system
++    path=/org/freedesktop/GeoClue2{,/**}
++    interface=org.freedesktop.DBus.Introspectable
++    member=Introspect
++    peer=(label=###PLUG_SECURITY_TAGS###),
++`
++
++const geoclueConnectedPlugAppArmor = `
++# Description: Allow using the geoclue location service and acting as
++# its session agent. This gives access to location data (subject to
++# the agent authorization on the service side) and lets the connected
++# app receive the daemon's agent calls.
++
++#include <abstractions/dbus-strict>
++
++dbus (send)
++    bus=system
++    path=/org/freedesktop/GeoClue2{,/**}
++    interface=org.freedesktop.DBus.Peer
++    member=Ping
++    peer=(label=###SLOT_SECURITY_TAGS###),
++dbus (receive, send)
++    bus=system
++    path=/org/freedesktop/GeoClue2{,/**}
++    interface=org.freedesktop.DBus.Properties
++    peer=(label=###SLOT_SECURITY_TAGS###),
++# do not use peer=(label=unconfined) here since this is DBus activated
++dbus (send)
++    bus=system
++    path=/org/freedesktop/GeoClue2{,/**}
++    interface=org.freedesktop.DBus.Properties
++    member="Get{,All}",
++
++# Allow access to the geoclue Manager, Client and Location APIs
++dbus (send)
++    bus=system
++    path=/org/freedesktop/GeoClue2{,/**}
++    interface=org.freedesktop.GeoClue2.{Manager,Client,Location}
++    peer=(label=###SLOT_SECURITY_TAGS###),
++
++# Receive signals emitted by the daemon (LocationUpdated on the
++# client's own object, NotifyActiveChange, PropertiesChanged)
++dbus (receive)
++    bus=system
++    path=/org/freedesktop/GeoClue2{,/**}
++    interface=org.freedesktop.GeoClue2.{Manager,Client,Location}
++    peer=(label=###SLOT_SECURITY_TAGS###),
++dbus (receive)
++    bus=system
++    path=/org/freedesktop/GeoClue2{,/**}
++    interface=org.freedesktop.DBus.Properties
++    member=PropertiesChanged
++    peer=(label=###SLOT_SECURITY_TAGS###),
++
++# Acting as the location agent: the daemon calls Authorize (and the
++# agent's properties) on /org/freedesktop/GeoClue2/Agent; the daemon's
++# slot side carries the peer-less send for this.
++dbus (receive)
++    bus=system
++    path=/org/freedesktop/GeoClue2/Agent
++    interface=org.freedesktop.GeoClue2.Agent
++    peer=(label=###SLOT_SECURITY_TAGS###),
++dbus (receive)
++    bus=system
++    path=/org/freedesktop/GeoClue2/Agent
++    interface=org.freedesktop.DBus.Properties
++    peer=(label=###SLOT_SECURITY_TAGS###),
++
++# Allow clients to introspect the service
++# do not use peer=(label=unconfined) here since this is DBus activated
++dbus (send)
++    bus=system
++    path=/org/freedesktop/GeoClue2{,/**}
++    interface=org.freedesktop.DBus.Introspectable
++    member=Introspect,
++`
++
++// The network-NMEA source binds a UDP listener. The default seccomp
++// template allows socket() for AF_INET/AF_INET6 but not bind(), so the
++// bind() call needs an explicit entry (the fprintd udev-monitor
++// precedent).
++const geocluePermanentSlotSecComp = `
++# network NMEA UDP listener
++bind
++`
++
++type geoclueInterface struct {
++	commonInterface
++}
++
++func (iface *geoclueInterface) SecCompPermanentSlot(spec *seccomp.Specification, slot *snap.SlotInfo) error {
++	spec.AddSnippet(geocluePermanentSlotSecComp)
++	return nil
++}
++
++func (iface *geoclueInterface) AppArmorPermanentSlot(spec *apparmor.Specification, slot *snap.SlotInfo) error {
++	if !implicitSystemPermanentSlot(slot) {
++		spec.AddSnippet(geocluePermanentSlotAppArmor)
++	}
++	return nil
++}
++
++func (iface *geoclueInterface) AppArmorConnectedSlot(spec *apparmor.Specification, plug *interfaces.ConnectedPlug, slot *interfaces.ConnectedSlot) error {
++	if !implicitSystemConnectedSlot(slot) {
++		old := "###PLUG_SECURITY_TAGS###"
++		new := plug.LabelExpression()
++		snippet := strings.Replace(geoclueConnectedSlotAppArmor, old, new, -1)
++		spec.AddSnippet(snippet)
++	}
++	return nil
++}
++
++func (iface *geoclueInterface) AppArmorConnectedPlug(spec *apparmor.Specification, plug *interfaces.ConnectedPlug, slot *interfaces.ConnectedSlot) error {
++	old := "###SLOT_SECURITY_TAGS###"
++	var new string
++	if implicitSystemConnectedSlot(slot) {
++		new = "unconfined"
++	} else {
++		new = slot.LabelExpression()
++	}
++	snippet := strings.Replace(geoclueConnectedPlugAppArmor, old, new, -1)
++	spec.AddSnippet(snippet)
++	return nil
++}
++
++func (iface *geoclueInterface) AutoConnect(*snap.PlugInfo, *snap.SlotInfo) bool {
++	// allow what declarations allowed
++	return true
++}
++
++func init() {
++	registerIface(&geoclueInterface{commonInterface: commonInterface{
++		name:                 "geoclue",
++		summary:              geoclueSummary,
++		baseDeclarationSlots: geoclueBaseDeclarationSlots,
++	}})
++}
+diff --git a/interfaces/builtin/kde_kauth.go b/interfaces/builtin/kde_kauth.go
+new file mode 100644
+index 0000000000..588941acd7
+--- /dev/null
++++ b/interfaces/builtin/kde_kauth.go
+@@ -0,0 +1,68 @@
++// -*- Mode: Go; indent-tabs-mode: t -*-
++
++/*
++ * Copyright (C) 2026 Canonical Ltd
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 3 as
++ * published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ *
++ */
++
++package builtin
++
++const kdeKauthSummary = `allows invoking KAuth helper actions on DBus-activated, unconfined KAuth helpers`
++
++const kdeKauthBaseDeclarationSlots = `
++  kde-kauth:
++    allow-installation:
++      slot-snap-type:
++        - core
++    deny-auto-connection: true
++`
++
++const kdeKauthConnectedPlugAppArmor = `
++#include <abstractions/dbus-strict>
++
++# Allow confined KDE applications to invoke privileged actions on KAuth
++# helpers (eg org.kde.plasmasetup's CreateUser/SetHostname actions used by
++# plasma-setup). KAuth's DBusHelperProxy always talks to the helper over the
++# fixed "org.kde.kf6auth" interface/path regardless of the helper's own
++# well-known bus name, so this is scoped by interface/member rather than by
++# destination name.
++#
++# Do not use peer=(label=unconfined) on the outgoing calls: the helper is
++# DBus-activated (see org.kde.plasmasetup.service), so it may not have a
++# running peer label yet when the message is sent.
++dbus (send)
++    bus=system
++    path=/
++    interface=org.kde.kf6auth
++    member={performAction,stopAction},
++
++# Allow receiving the helper's progress/result signals once it is running.
++dbus (receive)
++    bus=system
++    path=/
++    interface=org.kde.kf6auth
++    member=remoteSignal
++    peer=(label=unconfined),
++`
++
++func init() {
++	registerIface(&commonInterface{
++		name:                  "kde-kauth",
++		summary:               kdeKauthSummary,
++		implicitOnCore:        true,
++		baseDeclarationSlots:  kdeKauthBaseDeclarationSlots,
++		connectedPlugAppArmor: kdeKauthConnectedPlugAppArmor,
++	})
++}
+diff --git a/interfaces/builtin/pam_unix_chkpwd.go b/interfaces/builtin/pam_unix_chkpwd.go
+new file mode 100644
+index 0000000000..9832cc3ef0
+--- /dev/null
++++ b/interfaces/builtin/pam_unix_chkpwd.go
+@@ -0,0 +1,106 @@
++// -*- Mode: Go; indent-tabs-mode: t -*-
++
++/*
++ * Copyright (C) 2026 Canonical Ltd
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 3 as
++ * published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ *
++ */
++
++package builtin
++
++const pamUnixChkpwdSummary = `allows verifying a user's password via the unix_chkpwd/pam_extrausers_chkpwd helpers, and the pam_faillock/pam_exec lockout-check helpers that run alongside them (eg for screen lock/unlock)`
++
++const pamUnixChkpwdBaseDeclarationSlots = `
++  pam-unix-chkpwd:
++    allow-installation:
++      slot-snap-type:
++        - core
++    deny-auto-connection: true
++`
++
++const pamUnixChkpwdConnectedPlugAppArmor = `
++# Description: allow invoking the setuid/setgid helper binaries that PAM's
++# pam_unix and pam_extrausers modules exec to verify a user's password from
++# an unprivileged/confined caller (eg kscreenlocker_worker running inside
++# the plasma-kwin-wayland snap app, which cannot read /etc/shadow or
++# /var/lib/extrausers/shadow directly). Without this, PAM authentication
++# silently fails with "authentication failure" whenever it is performed
++# from inside a confined desktop session, eg when locking/unlocking the
++# screen (login via the unconfined display manager greeter is unaffected).
++
++# unix_chkpwd ships with its own dedicated AppArmor profile (see
++# /etc/apparmor.d/unix-chkpwd) which mediates its access to /etc/shadow,
++# so transition into that profile.
++/usr/sbin/unix_chkpwd Px,
++
++# pam_extrausers_chkpwd is specific to Ubuntu Core's extrausers scheme and
++# has no shipped AppArmor profile of its own. It is setgid root purely to
++# read /var/lib/extrausers/shadow, the same privilege level as other
++# unconfined, narrowly-scoped system helpers used by this project (eg the
++# KAuth helper connected via the kde-kauth interface), so let it run
++# unconfined rather than inherit the caller's (possibly much broader)
++# confinement.
++/usr/sbin/pam_extrausers_chkpwd Ux,
++
++# The rest of this project's common-auth PAM stack runs two more helpers
++# alongside pam_unix/pam_extrausers on every auth attempt, both of which
++# hit the same confinement gap: they work fine from the unconfined
++# display-manager greeter (login) but are silently denied -- and, for
++# pam_faillock, this is fatal to the whole auth attempt since it is
++# configured "requisite" -- when the caller is a confined desktop-session
++# process such as kscreenlocker_worker (screen lock/unlock).
++
++# pam_faillock needs to create/update its tally-file state directory the
++# first time anything calls into PAM after boot; grant that explicitly
++# rather than relying on some other, unconfined caller having already
++# created it.
++/run/faillock/ rw,
++/run/faillock/** rwk,
++
++# pam_exec unconditionally runs this project's lockout-not-enabled.sh
++# check as part of every auth attempt. It is a tiny, harmless script that
++# only tests for the presence of a single marker file (see
++# "snap set system users.lockout=true"), so let it run inline
++# (inheriting this profile) rather than crafting a dedicated AppArmor
++# profile for it, and allow it to read the marker file it checks for.
++/usr/lib/core/lockout-not-enabled.sh ix,
++/etc/writable/account-locked.enable r,
++`
++
++const pamUnixChkpwdConnectedPlugSecComp = `
++# Description: allow the chkpwd helpers to open the kernel audit socket.
++# The helpers are exec'd from inside the confined snap and inherit its
++# seccomp filter unconditionally (unlike AppArmor policy, which
++# unix_chkpwd/Px and pam_extrausers_chkpwd/Ux transition away from), and
++# the stock template allows socket() for every domain except AF_NETLINK
++# (expecting AppArmor to mediate it instead). pam's _audit_log() calls
++# audit_open() == socket(AF_NETLINK, SOCK_RAW, NETLINK_AUDIT) and treats
++# an open failure with any errno other than
++# EINVAL/EPROTONOSUPPORT/EAFNOSUPPORT as PAM_AUTH_ERR, overriding an
++# otherwise successful password check. (The subsequent netlink send from
++# a non-root caller also fails with EPERM, but pam explicitly handles
++# that case; only the socket creation itself needs allowing here.)
++socket AF_NETLINK - NETLINK_AUDIT
++`
++
++func init() {
++	registerIface(&commonInterface{
++		name:                  "pam-unix-chkpwd",
++		summary:               pamUnixChkpwdSummary,
++		implicitOnCore:        true,
++		baseDeclarationSlots:  pamUnixChkpwdBaseDeclarationSlots,
++		connectedPlugAppArmor: pamUnixChkpwdConnectedPlugAppArmor,
++		connectedPlugSecComp:  pamUnixChkpwdConnectedPlugSecComp,
++	})
++}
+diff --git a/interfaces/builtin/session_environment_broker.go b/interfaces/builtin/session_environment_broker.go
+new file mode 100644
+index 0000000000..14ad5eb92b
+--- /dev/null
++++ b/interfaces/builtin/session_environment_broker.go
+@@ -0,0 +1,100 @@
++// -*- Mode: Go; indent-tabs-mode: t -*-
++
++/*
++ * Copyright (C) 2026 Canonical Ltd
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 3 as
++ * published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ *
++ */
++
++package builtin
++
++import (
++	"github.com/snapcore/snapd/interfaces"
++	"github.com/snapcore/snapd/interfaces/apparmor"
++)
++
++const sessionEnvironmentBrokerSummary = `allows the GNOME session manager to request filtered environment updates`
++
++const sessionEnvironmentBrokerBaseDeclarationPlugs = `
++  session-environment-broker:
++    allow-installation: true
++    deny-auto-connection: true
++`
++
++const sessionEnvironmentBrokerBaseDeclarationSlots = `
++  session-environment-broker:
++    allow-installation:
++      slot-snap-type:
++        - app
++    deny-auto-connection: true
++`
++
++const sessionEnvironmentBrokerConnectedPlugAppArmor = `
++# The interface is intentionally bound to the first supported consumer
++# and provider. It grants one operation, not general D-Bus or systemd access.
++dbus (send)
++    bus=session
++    path=/org/ubuntu/SessionEnvironmentBroker
++    interface=org.ubuntu.SessionEnvironmentBroker
++    member=UpdateEnvironment
++    peer=(label="snap.ubuntu-desktop-session.session-environment-broker"),
++
++dbus (receive)
++    bus=session
++    path=/org/ubuntu/SessionEnvironmentBroker
++    interface=org.ubuntu.SessionEnvironmentBroker
++    member=UpdateEnvironment
++    peer=(label="snap.ubuntu-desktop-session.session-environment-broker"),
++`
++
++const sessionEnvironmentBrokerConnectedSlotAppArmor = `
++dbus (receive)
++    bus=session
++    path=/org/ubuntu/SessionEnvironmentBroker
++    interface=org.ubuntu.SessionEnvironmentBroker
++    member=UpdateEnvironment
++    peer=(label="snap.ubuntu-desktop-session.gnome-session-service"),
++
++dbus (send)
++    bus=session
++    path=/org/ubuntu/SessionEnvironmentBroker
++    interface=org.ubuntu.SessionEnvironmentBroker
++    member=UpdateEnvironment
++    peer=(label="snap.ubuntu-desktop-session.gnome-session-service"),
++`
++
++type sessionEnvironmentBrokerInterface struct {
++	commonInterface
++}
++
++func (iface *sessionEnvironmentBrokerInterface) AppArmorConnectedSlot(
++	spec *apparmor.Specification,
++	plug *interfaces.ConnectedPlug,
++	slot *interfaces.ConnectedSlot,
++) error {
++	spec.AddSnippet(sessionEnvironmentBrokerConnectedSlotAppArmor)
++	return nil
++}
++
++func init() {
++	registerIface(&sessionEnvironmentBrokerInterface{commonInterface{
++		name:                  "session-environment-broker",
++		summary:               sessionEnvironmentBrokerSummary,
++		implicitOnCore:        false,
++		implicitOnClassic:     false,
++		baseDeclarationPlugs:  sessionEnvironmentBrokerBaseDeclarationPlugs,
++		baseDeclarationSlots:  sessionEnvironmentBrokerBaseDeclarationSlots,
++		connectedPlugAppArmor: sessionEnvironmentBrokerConnectedPlugAppArmor,
++	}})
++}

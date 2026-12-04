@@ -1,0 +1,16 @@
+--- a/go.mod
++++ b/go.mod
+@@ -24,6 +24,7 @@
+ 	github.com/chai2010/gettext-go v1.0.3 // indirect
+ 	github.com/cilium/ebpf v0.9.1 // indirect
+ 	github.com/cloudflare/circl v1.6.3 // indirect
++	github.com/coreos/go-systemd v0.0.0-20191104093116-d3cd4ed1dbcf // indirect
+ 	github.com/cyphar/filepath-securejoin v0.4.1 // indirect
+ 	github.com/djherbis/times v1.6.0 // indirect
+ 	github.com/elliotwutingfeng/asciiset v0.0.0-20240214025120-24af97c84155 // indirect
+@@ -81,3 +82,5 @@
+ 	github.com/sirupsen/logrus v1.9.4-0.20230606125235-dd1b4c2e81af // indirect
+ 	gopkg.in/macaroon.v1 v1.0.0 // indirect
+ )
++
++replace github.com/snapcore/snapd => $EROFS_SNAPD_REPO

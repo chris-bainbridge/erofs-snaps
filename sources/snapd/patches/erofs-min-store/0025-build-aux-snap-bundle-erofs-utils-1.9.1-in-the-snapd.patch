@@ -1,0 +1,89 @@
+From ca98f675123a71a86c090ef34535a4f1bebb7fe6 Mon Sep 17 00:00:00 2001
+From: Chris Bainbridge <chris.bainbridge@canonical.com>
+Date: Sun, 29 Nov 2026 20:10:16 +0000
+Subject: [PATCH 25/25] build-aux/snap: bundle erofs-utils 1.9.1 in the snapd
+ snap
+
+snap/erofs runs dump.erofs --cat to read files and fsck.erofs to
+extract them, and mkfs.erofs when building images. Like unsquashfs,
+the tools are looked up in the snapd snap first and on PATH second,
+so a snapd snap without them makes EROFS snaps unusable on a system
+that has no erofs-utils installed.
+
+The core22 base ships erofs-utils 1.4, whose dump.erofs has no --cat
+(added in 1.8), so build 1.9.1 from the upstream git tag v1.9.1,
+pinned to its commit. The optional features that would stage extra
+shared libraries are disabled (libdeflate falls back to zlib; the
+bundled sha256 and xxhash are used), leaving the same libs the
+runtime part already stages. Only mkfs.erofs, dump.erofs and
+fsck.erofs are installed; erofsfuse and mount.erofs are not needed
+by snapd.
+
+(cherry picked from commit 1f33bb10105789a8716092391dd589e7e26f1c73)
+(cherry picked from commit 50e18433ccc73dfb2ad0a9f286787ec21de158ea)
+---
+ build-aux/snap/snapcraft.yaml | 47 +++++++++++++++++++++++++++++++++++
+ 1 file changed, 47 insertions(+)
+
+diff --git a/build-aux/snap/snapcraft.yaml b/build-aux/snap/snapcraft.yaml
+index a6bb93babb..17d05494e8 100644
+--- a/build-aux/snap/snapcraft.yaml
++++ b/build-aux/snap/snapcraft.yaml
+@@ -123,6 +123,7 @@ parts:
+       - liblzma5
+       - liblzo2-2
+       - libudev1
++      - libuuid1
+       - libzstd1
+       - xdelta3
+       - zlib1g
+@@ -660,3 +661,49 @@ parts:
+       - liblzo2-dev
+       - libzstd-dev
+       - zlib1g-dev
++
++  # The erofs-utils in the core22 archive is 1.4, which has no
++  # "dump.erofs --cat" (added in 1.8) that snap/erofs uses to read files and
++  # therefore cannot back the EROFS container support. Build 1.9.1 instead and
++  # ship only the three tools snapd calls: mkfs.erofs (Build), dump.erofs and
++  # fsck.erofs. Optional features that would pull extra shared libraries into
++  # the snapd snap are disabled; the bundled internal sha256 and xxhash
++  # implementations are used, and libdeflate falls back to zlib.
++  erofs-utils:
++    plugin: make
++    after:
++      - dynamic-linker
++    <<:
++      - *dynamic-linker
++    # tag v1.9.1, pinned to the commit it points at
++    source: https://github.com/erofs/erofs-utils.git
++    source-type: git
++    source-commit: d3fbccba6e409c100843563b416c47cd82c87ca0
++    override-build: |
++      ./autogen.sh
++      ./configure --prefix=/usr \
++          --disable-fuse \
++          --without-libdeflate \
++          --without-qpl \
++          --without-openssl \
++          --without-xxhash \
++          --without-libcurl \
++          --without-libxml2 \
++          --without-json-c \
++          --without-libnl3
++      make -j"${CRAFT_PARALLEL_BUILD_COUNT}"
++      install -Dm755 --strip -t "${CRAFT_PART_INSTALL}/usr/bin" \
++          mkfs/mkfs.erofs dump/dump.erofs fsck/fsck.erofs
++    override-prime: |
++      craftctl default
++      python3 "${CRAFT_PROJECT_DIR}/build-aux/snap/local/patch-dl.py" "/snap/snapd/current/usr/lib/${CRAFT_ARCH_TRIPLET_BUILD_FOR}/${DYNAMIC_LINKER}"
++    build-packages:
++      - autoconf
++      - automake
++      - libtool
++      - pkg-config
++      - liblz4-dev
++      - liblzma-dev
++      - libzstd-dev
++      - uuid-dev
++      - zlib1g-dev

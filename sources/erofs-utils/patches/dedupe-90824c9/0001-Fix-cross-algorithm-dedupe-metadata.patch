@@ -1,0 +1,209 @@
+From 90824c91dbb75046e91670b6abbac96de1e60a0a Mon Sep 17 00:00:00 2001
+From: Chris Bainbridge <chris.bainbridge@canonical.com>
+Date: Mon, 30 Nov 2026 22:20:22 +0000
+Subject: [PATCH 1/1] Fix cross-algorithm dedupe metadata
+
+Cross-algorithm dedupe writes HEAD2 indexes for reused extents. Record
+the donor's secondary algorithm and advertise large secondary pclusters
+in full-index layouts, so readers select the right decoder and length.
+
+If a match would need a third format, compress it locally instead of
+writing an unrepresentable reference. Add a standalone reproducer for
+mixed algorithms and pcluster sizes.
+---
+ lib/compress.c                | 37 ++++++++++++++-
+ repro-dedupe-secondary-alg.sh | 84 +++++++++++++++++++++++++++++++++++
+ 2 files changed, 119 insertions(+), 2 deletions(-)
+ create mode 100755 repro-dedupe-secondary-alg.sh
+
+diff --git a/lib/compress.c b/lib/compress.c
+index fac15b5..988ac2d 100644
+--- a/lib/compress.c
++++ b/lib/compress.c
+@@ -48,6 +48,7 @@ struct z_erofs_compress_ictx {		/* inode context */
+ 	bool fix_dedupedfrag;
+ 	bool fragemitted;
+ 	bool dedupe;
++	bool dedupe_algofmt2_used;
+ 	bool data_unaligned;
+ 
+ 	/* fields for write indexes */
+@@ -340,12 +341,25 @@ static int z_erofs_compress_dedupe(struct z_erofs_compress_sctx *ctx)
+ 			.end = ctx->queue + ctx->tail,
+ 			.cur = ctx->queue + ctx->head,
+ 		};
++		bool need_algofmt2;
+ 		int delta;
+ 
+ 		if (z_erofs_dedupe_match(&dctx))
+ 			break;
+ 
+ 		DBG_BUGON(dctx.e.inlined);
++		need_algofmt2 = !dctx.e.raw &&
++			dctx.e.algofmt != inode->z_algorithmtype[0];
++		/*
++		 * The inode header can describe only two compression formats.
++		 * HEAD2 refers to z_algorithmtype[1], which defaults to LZ4.
++		 * Keep deduping across formats only while all such extents use the
++		 * same secondary format; otherwise compress this extent normally.
++		 */
++		if (need_algofmt2 && ctx->ictx->dedupe_algofmt2_used &&
++		    inode->z_algorithmtype[1] != dctx.e.algofmt)
++			break;
++
+ 		delta = ctx->queue + ctx->head - dctx.cur;
+ 		/*
+ 		 * For big pcluster dedupe, leave two indices at least to store
+@@ -379,6 +393,10 @@ static int z_erofs_compress_dedupe(struct z_erofs_compress_sctx *ctx)
+ 			ei->e.partial = true;
+ 			ei->e.length -= delta;
+ 		}
++		if (need_algofmt2) {
++			inode->z_algorithmtype[1] = dctx.e.algofmt;
++			ctx->ictx->dedupe_algofmt2_used = true;
++		}
+ 		ctx->ictx->dedupe = true;
+ 		erofs_sb_set_dedupe(sbi);
+ 
+@@ -1088,6 +1106,8 @@ static int z_erofs_prepare_layout(struct erofs_inode *inode,
+ {
+ 	struct erofs_sb_info *sbi = inode->sbi;
+ 	struct z_erofs_metadata_ctx *ctx;
++	struct z_erofs_extent_item *ei;
++	bool big_algofmt2 = false;
+ 	unsigned int metasz;
+ 	int ret;
+ 
+@@ -1105,12 +1125,23 @@ static int z_erofs_prepare_layout(struct erofs_inode *inode,
+ 		metasz = Z_EROFS_FULL_INDEX_START(0);
+ 		goto out;
+ 	}
++	/*
++	 * HEAD2 extents use z_algorithmtype[1].  If a deduped extent uses a
++	 * larger pcluster than the inode's primary compressor, the inode must
++	 * advertise large secondary pclusters too, even in full-index layout.
++	 */
++	list_for_each_entry(ei, &ctx->extents, list) {
++		if (!ei->e.raw && ei->e.plen > erofs_blksiz(sbi) &&
++		    ei->e.algofmt != inode->z_algorithmtype[0]) {
++			big_algofmt2 = true;
++			break;
++		}
++	}
+ 
+ 	/* TODO: support writing encoded extents for ztailpacking later. */
+ 	if (erofs_sb_has_48bit(sbi) && !inode->idata_size) {
+ 		bool pstart_hi = false, unaligned_data = false;
+ 		unsigned int lclusterbits, nexts;
+-		struct z_erofs_extent_item *ei;
+ 		erofs_off_t pstart, pend;
+ 		unsigned int recsz, moff;
+ 		int devid;
+@@ -1176,7 +1207,8 @@ static int z_erofs_prepare_layout(struct erofs_inode *inode,
+ 
+ 	if (erofs_sb_has_big_pcluster(sbi)) {
+ 		inode->z_advise |= Z_EROFS_ADVISE_BIG_PCLUSTER_1;
+-		if (inode->datalayout == EROFS_INODE_COMPRESSED_COMPACT)
++		if (inode->datalayout == EROFS_INODE_COMPRESSED_COMPACT ||
++		    big_algofmt2)
+ 			inode->z_advise |= Z_EROFS_ADVISE_BIG_PCLUSTER_2;
+ 	}
+ 
+@@ -2076,6 +2108,7 @@ void *erofs_prepare_compressed_file(struct erofs_importer *im,
+ 	ictx->fix_dedupedfrag = false;
+ 	ictx->fragemitted = false;
+ 	ictx->dedupe = false;
++	ictx->dedupe_algofmt2_used = false;
+ 	return ictx;
+ err_out:
+ 	free(ictx);
+diff --git a/repro-dedupe-secondary-alg.sh b/repro-dedupe-secondary-alg.sh
+new file mode 100755
+index 0000000..ab8699f
+--- /dev/null
++++ b/repro-dedupe-secondary-alg.sh
+@@ -0,0 +1,84 @@
++#!/bin/sh
++# SPDX-License-Identifier: GPL-2.0+
++# Reproduce a cross-algorithm dedupe reference to a secondary format.
++#
++# The donor is compressed with Zstandard using 16 KiB pclusters. The
++# consumer uses the primary LZ4HC compressor with 4 KiB pclusters and
++# contains the donor as a suffix. With -Ededupe, the consumer can
++# reference the donor's larger Zstandard extent using a HEAD2 index.
++# Both files must extract byte-identically.
++
++set -eu
++
++MKFS=${MKFS:-mkfs.erofs}
++FSCK=${FSCK:-fsck.erofs}
++MKFS_ARGS=${MKFS_ARGS:---workers=1}
++WORK=$(mktemp -d "${TMPDIR:-/tmp}/erofs-dedupe-secondary.XXXXXX")
++trap 'rm -rf "$WORK"' EXIT
++
++gen()
++{
++	openssl enc -aes-128-ctr -nosalt -K "$1" \
++		-iv 00000000000000000000000000000000 </dev/zero 2>/dev/null |
++		head -c "$2" | od -An -tx1 -v
++}
++
++mkdir "$WORK/input"
++gen 00000000000000000000000000000002 524288 > "$WORK/input/a-donor"
++{
++	gen 00000000000000000000000000000001 10000
++	cat "$WORK/input/a-donor"
++} > "$WORK/input/b-consumer"
++printf '16384 1 ^a-donor$\n4096 0 ^b-consumer$\n' > "$WORK/hints"
++
++"$MKFS" -V | head -1
++for dedupe in no yes; do
++	image="$WORK/$dedupe.erofs"
++	out="$WORK/$dedupe.out"
++	set --
++	if [ "$dedupe" = yes ]; then
++		set -- -Ededupe
++	fi
++	# MKFS_ARGS is intentionally word-split to permit options such as
++	# --workers=1. Disable the warning for this deliberate split.
++	# shellcheck disable=SC2086
++	"$MKFS" $MKFS_ARGS -zlz4hc,12:zstd,level=15 -C65536 \
++		--compress-hints="$WORK/hints" "$@" "$image" "$WORK/input"
++	"$FSCK" --extract="$out" "$image"
++	cmp "$WORK/input/a-donor" "$out/a-donor"
++	cmp "$WORK/input/b-consumer" "$out/b-consumer"
++	printf 'PASS: cross-algorithm dedupe %s\n' "$dedupe"
++done
++
++# The inode header can represent only one secondary format. A later match
++# requiring another format must be compressed normally rather than encoded
++# as an invalid HEAD2 reference.
++mkdir "$WORK/multi"
++gen 00000000000000000000000000000012 262144 > "$WORK/multi/a-zstd"
++gen 00000000000000000000000000000013 262144 > "$WORK/multi/b-lzma"
++{
++	gen 00000000000000000000000000000011 10000
++	cat "$WORK/multi/a-zstd"
++	gen 00000000000000000000000000000014 10000
++	cat "$WORK/multi/b-lzma"
++} > "$WORK/multi/c-lz4"
++printf '16384 1 ^a-zstd$\n16384 2 ^b-lzma$\n4096 0 ^c-lz4$\n' \
++	> "$WORK/multi-hints"
++
++for dedupe in no yes; do
++	image="$WORK/multi-$dedupe.erofs"
++	out="$WORK/multi-$dedupe.out"
++	set --
++	if [ "$dedupe" = yes ]; then
++		set -- -Ededupe
++	fi
++	# shellcheck disable=SC2086
++	"$MKFS" $MKFS_ARGS -zlz4hc,12:zstd,level=15:lzma,level=6 \
++		-C65536 --compress-hints="$WORK/multi-hints" \
++		"$@" "$image" "$WORK/multi"
++	"$FSCK" --extract="$out" "$image"
++	for file in a-zstd b-lzma c-lz4; do
++		cmp "$WORK/multi/$file" "$out/$file"
++	done
++	printf 'PASS: third-algorithm fallback (dedupe %s)\n' "$dedupe"
++done

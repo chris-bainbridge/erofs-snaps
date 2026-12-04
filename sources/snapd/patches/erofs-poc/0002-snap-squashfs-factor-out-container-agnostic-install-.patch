@@ -1,0 +1,108 @@
+From ae9c2c3022a225212b5bfccffadcf8823dfebf97 Mon Sep 17 00:00:00 2001
+From: Chris Bainbridge <chris.bainbridge@canonical.com>
+Date: Sun, 29 Nov 2026 16:01:00 +0000
+Subject: [PATCH 02/27] snap/squashfs: factor out container-agnostic install
+ helper
+
+InstallContainer holds the hard link, symlink and copy logic that
+Install previously implemented inline, so another container backend can
+share it instead of duplicating the overlayfs, MustNotCrossDevices and
+integrity data handling. Install is now a thin wrapper and behaves
+exactly as before; the only other change is that the container is used
+for the SNAPPY_SQUASHFS_UNPACK_FOR_TESTS hook instead of the concrete
+squashfs snap.
+
+VerifyContentAccessibleForBuild is exported for the same reason: the
+source tree checks before a build are independent of the image format.
+---
+ snap/squashfs/squashfs.go | 32 +++++++++++++++++++++++++-------
+ 1 file changed, 25 insertions(+), 7 deletions(-)
+
+diff --git a/snap/squashfs/squashfs.go b/snap/squashfs/squashfs.go
+index 9467586e9a..20124fa46d 100644
+--- a/snap/squashfs/squashfs.go
++++ b/snap/squashfs/squashfs.go
+@@ -173,6 +173,17 @@ func tryCopyWithIntegrityData(snapPath, targetPath string, opts *snap.InstallOpt
+ 
+ // Install installs a squashfs snap file through an appropriate method.
+ func (s *Snap) Install(targetPath, mountDir string, opts *snap.InstallOptions) (bool, error) {
++	return InstallContainer(s, s.path, targetPath, mountDir, opts)
++}
++
++// InstallContainer installs the snap file at snapPath to targetPath using the
++// most appropriate method: hard link, symlink (seeding only) or copy, and also
++// links or copies any integrity data if requested in opts.
++//
++// This is independent of the container format: container is only used to
++// unpack the snap into mountDir when SNAPPY_SQUASHFS_UNPACK_FOR_TESTS is set,
++// as tests cannot mount a snap.
++func InstallContainer(container snap.Container, snapPath, targetPath, mountDir string, opts *snap.InstallOptions) (bool, error) {
+ 
+ 	// ensure mount-point and blob target dir.
+ 	for _, dir := range []string{mountDir, filepath.Dir(targetPath)} {
+@@ -182,18 +193,18 @@ func (s *Snap) Install(targetPath, mountDir string, opts *snap.InstallOptions) (
+ 	}
+ 
+ 	// This is required so that the tests can simulate a mounted
+-	// snap when we "install" a squashfs snap in the tests.
++	// snap when we "install" a snap in the tests.
+ 	// We can not mount it for real in the tests, so we just unpack
+ 	// it to the location which is good enough for the tests.
+ 	if osutil.GetenvBool("SNAPPY_SQUASHFS_UNPACK_FOR_TESTS") {
+-		if err := s.Unpack("*", mountDir); err != nil {
++		if err := container.Unpack("*", mountDir); err != nil {
+ 			return false, err
+ 		}
+ 	}
+ 
+ 	// nothing to do, happens on e.g. first-boot when we already
+ 	// booted with the OS snap but its also in the seed.yaml
+-	if s.path == targetPath || osutil.FilesAreEqual(s.path, targetPath) {
++	if snapPath == targetPath || osutil.FilesAreEqual(snapPath, targetPath) {
+ 		didNothing := true
+ 		return didNothing, nil
+ 	}
+@@ -209,7 +220,7 @@ func (s *Snap) Install(targetPath, mountDir string, opts *snap.InstallOptions) (
+ 	if overlayRoot == "" {
+ 		// try to (hard)link the file, but go on to trying to copy it
+ 		// if it fails for whatever reason
+-		err := tryLinkWithIntegrityData(osLink, s.path, targetPath, opts)
++		err := tryLinkWithIntegrityData(osLink, snapPath, targetPath, opts)
+ 		if err == nil {
+ 			// Success, no need to do the copy
+ 			return false, nil
+@@ -228,9 +239,9 @@ func (s *Snap) Install(targetPath, mountDir string, opts *snap.InstallOptions) (
+ 		// note that on UC20, the snap file could be in a deep subdir of
+ 		// SnapSeedDir, i.e. /var/lib/snapd/seed/systems/20200521/snaps/<name>.snap
+ 		// so we need to check if it has the prefix of the seed dir
+-		cleanSrc := filepath.Clean(s.path)
++		cleanSrc := filepath.Clean(snapPath)
+ 		if strings.HasPrefix(cleanSrc, dirs.SnapSeedDir) {
+-			err := tryLinkWithIntegrityData(os.Symlink, s.path, targetPath, opts)
++			err := tryLinkWithIntegrityData(os.Symlink, snapPath, targetPath, opts)
+ 			if err == nil {
+ 				// Success, no need to do the copy
+ 				return false, nil
+@@ -241,7 +252,7 @@ func (s *Snap) Install(targetPath, mountDir string, opts *snap.InstallOptions) (
+ 		}
+ 	}
+ 
+-	return false, tryCopyWithIntegrityData(s.path, targetPath, opts)
++	return false, tryCopyWithIntegrityData(snapPath, targetPath, opts)
+ }
+ 
+ // unsquashfsStderrWriter is a helper that captures errors from
+@@ -655,6 +666,13 @@ func verifyContentAccessibleForBuild(sourceDir string) error {
+ 	return errPaths.asErr()
+ }
+ 
++// VerifyContentAccessibleForBuild checks whether the content under source
++// directory is usable to the user and can be represented by a container
++// builder such as mksquashfs. It is independent of the container format.
++func VerifyContentAccessibleForBuild(sourceDir string) error {
++	return verifyContentAccessibleForBuild(sourceDir)
++}
++
+ type MksquashfsError struct {
+ 	msg string
+ }

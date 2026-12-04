@@ -1,0 +1,162 @@
+From 681743518c653f803a05a6e70f76f5b256e1fe3a Mon Sep 17 00:00:00 2001
+From: Chris Bainbridge <chris.bainbridge@canonical.com>
+Date: Sun, 29 Nov 2026 16:29:46 +0000
+Subject: [PATCH 16/27] packaging,core-initrd: depend on erofs-utils
+
+Add erofs-utils as a recommendation of the snapd package, next to
+squashfs-tools which is still needed for the snaps that use squashfs, so
+that the tools needed to read EROFS snap containers (dump.erofs,
+fsck.erofs) are normally installed.
+
+The core initramfs likewise needs the erofs kernel module to mount an
+EROFS base or kernel snap, and erofs-utils to read a gadget snap in
+snap-bootstrap, so add the module and both tools to the initramfs and
+erofs-utils to the package dependencies.
+
+erofs-utils is only recommended for the moment because EROFS snaps are
+not yet produced by default.
+---
+ core-initrd/24.04/debian/control                  | 1 +
+ core-initrd/25.10/debian/control                  | 1 +
+ core-initrd/26.04/debian/control                  | 1 +
+ core-initrd/26.10/bin/ubuntu-core-initramfs       | 2 ++
+ core-initrd/26.10/debian/control                  | 1 +
+ core-initrd/26.10/modules/main/extra-modules.conf | 1 +
+ packaging/arch/PKGBUILD                           | 1 +
+ packaging/debian-sid/control                      | 3 ++-
+ packaging/fedora/snapd.spec                       | 4 ++++
+ packaging/ubuntu-26.04/control                    | 3 ++-
+ 10 files changed, 16 insertions(+), 2 deletions(-)
+
+diff --git a/core-initrd/24.04/debian/control b/core-initrd/24.04/debian/control
+index 5e280e7ac2..00eb4ae469 100644
+--- a/core-initrd/24.04/debian/control
++++ b/core-initrd/24.04/debian/control
+@@ -37,6 +37,7 @@ Depends: ${python3:Depends}, ${misc:Depends}, dracut-core (>= 051-1),
+          mount,
+          plymouth-label-ft,
+          plymouth-theme-spinner,
++         erofs-utils,
+          squashfs-tools,
+          systemd,
+          systemd-boot-efi,
+diff --git a/core-initrd/25.10/debian/control b/core-initrd/25.10/debian/control
+index 2647fc8fcd..74b422cb12 100644
+--- a/core-initrd/25.10/debian/control
++++ b/core-initrd/25.10/debian/control
+@@ -37,6 +37,7 @@ Depends: ${python3:Depends}, ${misc:Depends}, dracut-core (>= 051-1),
+          mount,
+          plymouth-label-ft,
+          plymouth-theme-spinner,
++         erofs-utils,
+          squashfs-tools,
+          systemd,
+          systemd-boot-efi,
+diff --git a/core-initrd/26.04/debian/control b/core-initrd/26.04/debian/control
+index 49d4d84f4b..5cb74b3001 100644
+--- a/core-initrd/26.04/debian/control
++++ b/core-initrd/26.04/debian/control
+@@ -38,6 +38,7 @@ Depends: ${python3:Depends}, ${misc:Depends}, dracut-core (>= 051-1),
+          mount,
+          plymouth-label-ft,
+          plymouth-theme-spinner,
++         erofs-utils,
+          squashfs-tools,
+          systemd,
+          systemd-boot-efi,
+diff --git a/core-initrd/26.10/bin/ubuntu-core-initramfs b/core-initrd/26.10/bin/ubuntu-core-initramfs
+index d37a71d100..5cd7ca49c4 100755
+--- a/core-initrd/26.10/bin/ubuntu-core-initramfs
++++ b/core-initrd/26.10/bin/ubuntu-core-initramfs
+@@ -450,10 +450,12 @@ def install_misc(dest_dir, sysroot, deb_arch, ubuntu_release):
+         "/usr/bin/partx",
+         "/usr/bin/plymouth",
+         "/usr/bin/unsquashfs",
++        "/usr/bin/dump.erofs",
+         "/usr/lib/" + deb_arch + "/plymouth/label-freetype.so",
+         "/usr/lib/" + deb_arch + "/plymouth/script.so",
+         "/usr/lib/" + deb_arch + "/plymouth/two-step.so",
+         "/usr/sbin/depmod",
++        "/usr/sbin/fsck.erofs",
+         "/usr/sbin/insmod",
+         "/usr/sbin/lsmod",
+         "/usr/sbin/modinfo",
+diff --git a/core-initrd/26.10/debian/control b/core-initrd/26.10/debian/control
+index 49d4d84f4b..5cb74b3001 100644
+--- a/core-initrd/26.10/debian/control
++++ b/core-initrd/26.10/debian/control
+@@ -38,6 +38,7 @@ Depends: ${python3:Depends}, ${misc:Depends}, dracut-core (>= 051-1),
+          mount,
+          plymouth-label-ft,
+          plymouth-theme-spinner,
++         erofs-utils,
+          squashfs-tools,
+          systemd,
+          systemd-boot-efi,
+diff --git a/core-initrd/26.10/modules/main/extra-modules.conf b/core-initrd/26.10/modules/main/extra-modules.conf
+index 887b7f5ff3..27ee2b943e 100644
+--- a/core-initrd/26.10/modules/main/extra-modules.conf
++++ b/core-initrd/26.10/modules/main/extra-modules.conf
+@@ -1,6 +1,7 @@
+ nvme
+ hid-generic
+ squashfs
++erofs
+ ahci
+ usb-storage
+ nls_iso8859-1
+diff --git a/packaging/arch/PKGBUILD b/packaging/arch/PKGBUILD
+index c2fc4ad993..a05d1782d4 100644
+--- a/packaging/arch/PKGBUILD
++++ b/packaging/arch/PKGBUILD
+@@ -10,6 +10,7 @@ pkgname=snapd
+ pkgdesc="Service and tools for management of snap packages."
+ depends=('squashfs-tools' 'libseccomp' 'libsystemd' 'libcap' 'apparmor')
+ optdepends=('bash-completion: bash completion support'
++            'erofs-utils: EROFS snap containers'
+             'xdg-desktop-portal: desktop integration')
+ pkgver=2.78
+ pkgrel=1
+diff --git a/packaging/debian-sid/control b/packaging/debian-sid/control
+index 26c92f1841..c5de0a314d 100644
+--- a/packaging/debian-sid/control
++++ b/packaging/debian-sid/control
+@@ -110,7 +110,8 @@ Breaks: snap-confine (<< 2.23),
+         snap (<< 2013-11-29),
+         ${snapd:Breaks}
+ Static-Built-Using: ${misc:Static-Built-Using}
+-Recommends: gnupg
++Recommends: erofs-utils,
++            gnupg
+ Suggests: zenity | kdialog
+ Built-Using: ${Built-Using} ${misc:Built-Using}
+ Description: Daemon and tooling that enable snap packages
+diff --git a/packaging/fedora/snapd.spec b/packaging/fedora/snapd.spec
+index 5b99146515..932edb8e5f 100644
+--- a/packaging/fedora/snapd.spec
++++ b/packaging/fedora/snapd.spec
+@@ -142,6 +142,10 @@ BuildRequires:  squashfs-tools
+ 
+ Requires:       snap-confine%{?_isa} = %{version}-%{release}
+ Requires:       squashfs-tools
++# EROFS snap containers need erofs-utils, squashfs is still used by most snaps
++%if 0%{?fedora}
++Recommends:     erofs-utils
++%endif
+ 
+ %if 0%{?rhel} && 0%{?rhel} < 8
+ # Rich dependencies not available, always pull in squashfuse
+diff --git a/packaging/ubuntu-26.04/control b/packaging/ubuntu-26.04/control
+index eb0f98ba81..35dcf39248 100644
+--- a/packaging/ubuntu-26.04/control
++++ b/packaging/ubuntu-26.04/control
+@@ -68,7 +68,8 @@ Depends: adduser,
+          ${dbussession:Depends},
+          ${misc:Depends},
+          ${shlibs:Depends}
+-Recommends: gnupg
++Recommends: erofs-utils,
++            gnupg
+ Suggests: zenity | kdialog
+ Built-Using: ${Built-Using} ${misc:Built-Using}
+ Description: Daemon and tooling that enable snap packages

@@ -1,0 +1,432 @@
+From fd825d89fc1c0c95819a2f7e199decef7e126ab3 Mon Sep 17 00:00:00 2001
+From: Chris Bainbridge <chris.bainbridge@canonical.com>
+Date: Sun, 29 Nov 2026 17:39:00 +0000
+Subject: [PATCH 22/25] install, preseed, snapstate: stop guessing the
+ container format
+
+Several places wrote mount units with Type=squashfs when they could not
+detect the container format of a snap, which produces units that cannot
+mount an EROFS snap.
+
+- gadget/install now determines the format of the container that is
+  actually mounted during install (the seed snap, not the blob at its
+  final location, which is not there yet): from the blob when the mount
+  is file-backed, otherwise from the filesystem type reported by the
+  kernel. It returns an error when the format cannot be determined.
+- snapstate and preseed return an error for a blob that exists but is
+  not a recognisable container. Only a blob that is not present at all
+  (test fixtures, a seed that has not been copied) keeps the historical
+  squashfs default, with a logger.Noticef so it is visible.
+- snapfile.MountFsType returns the stat error for a path that does not
+  exist, so callers can tell "not there" from "not a container".
+
+The snap fixtures created by snaptest.MockSnap now start with a
+squashfs magic instead of arbitrary text: they are placeholders, but
+they must not look like a corrupt container now that the container type
+is actually inspected. Tests are updated for all of the above.
+
+(cherry picked from commit e53d15baeeb2c80ebb63285d40b5f52e33c9256c)
+(cherry picked from commit 74e9815fc13cfdde3a62961bbe65355d072a0c07)
+---
+ gadget/install/content.go      | 53 +++++++++++++++-----
+ gadget/install/content_test.go | 88 ++++++++++++++++++++++++++--------
+ image/preseed/preseed_linux.go | 14 ++++--
+ image/preseed/preseed_test.go  | 25 ++++++++++
+ overlord/snapstate/snapmgr.go  | 14 ++++--
+ snap/snapfile/snapfile.go      |  9 +++-
+ snap/snapfile/snapfile_test.go |  6 ++-
+ snap/snaptest/snaptest.go      | 12 +++--
+ 8 files changed, 175 insertions(+), 46 deletions(-)
+
+diff --git a/gadget/install/content.go b/gadget/install/content.go
+index 77f67e08d2..aff2cd58b7 100644
+--- a/gadget/install/content.go
++++ b/gadget/install/content.go
+@@ -33,6 +33,7 @@ import (
+ 	"github.com/snapcore/snapd/gadget/quantity"
+ 	"github.com/snapcore/snapd/kernel"
+ 	"github.com/snapcore/snapd/logger"
++	"github.com/snapcore/snapd/osutil"
+ 	"github.com/snapcore/snapd/osutil/mkfs"
+ 	"github.com/snapcore/snapd/snap"
+ 	"github.com/snapcore/snapd/snap/snapfile"
+@@ -176,7 +177,7 @@ func writeFilesystemContent(laidOut *gadget.LaidOutStructure, kSnapInfo *KernelS
+ 				}})
+ 			// Create mount unit to make the component content
+ 			// available from the drivers tree.
+-			if err := writeContainerMountUnit(destRoot, cpi); err != nil {
++			if err := writeContainerMountUnit(destRoot, cpi, c.MountPoint); err != nil {
+ 				return err
+ 			}
+ 		}
+@@ -184,7 +185,7 @@ func writeFilesystemContent(laidOut *gadget.LaidOutStructure, kSnapInfo *KernelS
+ 		cpi := snap.MinimalSnapContainerPlaceInfo(kSnapInfo.Name, kSnapInfo.Revision)
+ 		// Create mount unit to make the kernel snap content available from
+ 		// the drivers tree.
+-		if err := writeContainerMountUnit(destRoot, cpi); err != nil {
++		if err := writeContainerMountUnit(destRoot, cpi, kSnapInfo.MountPoint); err != nil {
+ 			return err
+ 		}
+ 
+@@ -203,20 +204,50 @@ func writeFilesystemContent(laidOut *gadget.LaidOutStructure, kSnapInfo *KernelS
+ 	return nil
+ }
+ 
+-func writeContainerMountUnit(destRoot string, cpi snap.ContainerPlaceInfo) error {
++// containerFsTypeForMountPoint determines the container format of a snap or
++// component that is currently mounted at mountPoint. The format is taken from
++// the mount itself: from the blob that backs the mount when the mount is
++// file-backed (EROFS), or from the filesystem type reported by the kernel
++// otherwise (loop-backed squashfs). It returns an error when the format cannot
++// be determined instead of assuming one: writing a mount unit with the wrong
++// type produces a system that cannot mount its snaps.
++func containerFsTypeForMountPoint(mountPoint string) (string, error) {
++	entries, err := osutil.LoadMountInfo()
++	if err != nil {
++		return "", err
++	}
++	for _, entry := range entries {
++		if entry.MountDir != mountPoint {
++			continue
++		}
++		// A file-backed container is identified from the blob itself,
++		// which is authoritative and also works for fuse mounts.
++		if fi, err := os.Stat(entry.MountSource); err == nil && fi.Mode().IsRegular() {
++			if fstype, err := snapfile.MountFsType(entry.MountSource); err == nil && fstype != "" {
++				return fstype, nil
++			}
++		}
++		switch entry.FsType {
++		case "squashfs", "erofs":
++			return entry.FsType, nil
++		case "fuse.erofsfuse":
++			return "erofs", nil
++		}
++	}
++	return "", fmt.Errorf("cannot determine the container format of the snap mounted at %q", mountPoint)
++}
++
++func writeContainerMountUnit(destRoot string, cpi snap.ContainerPlaceInfo, containerMountPoint string) error {
+ 	// Create mount unit to make the kernel snap content available from
+-	// the drivers tree.
++	// the drivers tree. The blob itself is not necessarily present at its
++	// final location yet (the snap is still in the seed during install),
++	// so the container type comes from the mounted container.
+ 	containerPath := dirs.StripRootDir(cpi.MountFile())
+ 	whereDir := dirs.StripRootDir(cpi.MountDir())
+ 
+-	// the mount unit must declare the type of the container, which can be
+-	// squashfs or erofs. The blob may not be readable from here (for
+-	// instance when the target root is not the one holding it); fall back
+-	// to the type used before EROFS support in that case.
+-	fstype, err := snapfile.MountFsType(cpi.MountFile())
++	fstype, err := containerFsTypeForMountPoint(containerMountPoint)
+ 	if err != nil {
+-		logger.Debugf("cannot determine container format of %q, assuming squashfs: %v", cpi.MountFile(), err)
+-		fstype = "squashfs"
++		return err
+ 	}
+ 	hostFsType, options, err := systemd.HostFsTypeAndMountOptions(fstype)
+ 	if err != nil {
+diff --git a/gadget/install/content_test.go b/gadget/install/content_test.go
+index 9215e0ac24..a9a9d29e24 100644
+--- a/gadget/install/content_test.go
++++ b/gadget/install/content_test.go
+@@ -24,6 +24,7 @@ import (
+ 	"fmt"
+ 	"os"
+ 	"path/filepath"
++	"strings"
+ 	"syscall"
+ 
+ 	. "gopkg.in/check.v1"
+@@ -260,13 +261,17 @@ func (s *contentTestSuite) TestWriteFilesystemContent(c *C) {
+ func (s *contentTestSuite) testWriteFilesystemContentDriversTree(c *C, kMntPoint string, modulesComps []install.KernelModulesComponentInfo, isCore bool) {
+ 	defer dirs.SetRootDir(dirs.GlobalRootDir)
+ 	dirs.SetRootDir(c.MkDir())
+-	restore := osutil.MockMountInfo(``)
++
++	kMntPoint = filepath.Join(dirs.GlobalRootDir, kMntPoint)
++	mountPoints := []string{kMntPoint}
++	for _, comp := range modulesComps {
++		mountPoints = append(mountPoints, comp.MountPoint)
++	}
++	restore := osutil.MockMountInfo(squashfsMountInfo(mountPoints...))
+ 	defer restore()
+ 	restore = squashfs.MockNeedsFuse(false)
+ 	defer restore()
+ 
+-	kMntPoint = filepath.Join(dirs.GlobalRootDir, kMntPoint)
+-
+ 	dataMntPoint := filepath.Join(dirs.SnapRunDir, "gadget-install/dev-node2")
+ 	restore = install.MockSysMount(func(source, target, fstype string, flags uintptr, data string) error {
+ 		c.Check(source, Equals, "/dev/node2")
+@@ -388,6 +393,16 @@ WantedBy=multi-user.target
+ 	}
+ }
+ 
++// squashfsMountInfo returns mountinfo content describing the given mount
++// points as loop-mounted squashfs containers.
++func squashfsMountInfo(mountPoints ...string) string {
++	var b strings.Builder
++	for i, p := range mountPoints {
++		fmt.Fprintf(&b, "%d 1 8:%d / %s rw,relatime - squashfs /dev/loop%d ro\n", 100+i, i, p, i)
++	}
++	return b.String()
++}
++
+ func (s *contentTestSuite) TestWriteFilesystemContentDriversTreeCore(c *C) {
+ 	isCore := true
+ 	s.testWriteFilesystemContentDriversTree(c,
+@@ -452,13 +467,13 @@ func (s *contentTestSuite) TestWriteFilesystemContentDriversTreeHybridWithKmods(
+ func (s *contentTestSuite) TestWriteFilesystemContentDriversTreeIdempotent(c *C) {
+ 	defer dirs.SetRootDir(dirs.GlobalRootDir)
+ 	dirs.SetRootDir(c.MkDir())
+-	restore := osutil.MockMountInfo("")
+-	defer restore()
+-	restore = squashfs.MockNeedsFuse(false)
+-	defer restore()
+ 
+ 	kMntPoint := filepath.Join(dirs.SnapMountDir, "pc-kernel/111")
+ 	kMntPoint = filepath.Join(dirs.GlobalRootDir, kMntPoint)
++	restore := osutil.MockMountInfo(squashfsMountInfo(kMntPoint))
++	defer restore()
++	restore = squashfs.MockNeedsFuse(false)
++	defer restore()
+ 
+ 	dataMntPoint := filepath.Join(dirs.SnapRunDir, "gadget-install/dev-node2")
+ 	restore = install.MockSysMount(func(source, target, fstype string, flags uintptr, data string) error {
+@@ -501,6 +516,8 @@ func (s *contentTestSuite) TestWriteFilesystemContentDriversTreeIdempotent(c *C)
+ 		IsCore:           false,
+ 		ModulesComps:     kMods,
+ 	}
++	restore = osutil.MockMountInfo(squashfsMountInfo(kMntPoint, kMods[0].MountPoint))
++	defer restore()
+ 
+ 	var calls int
+ 	restore = install.MockKernelEnsureKernelDriversTree(func(kMntPts kernel.MountPoints, compsMntPts []kernel.ModulesCompMountPoints, destDir string, opts *kernel.KernelDriversTreeOptions) (err error) {
+@@ -540,21 +557,16 @@ func (s *contentTestSuite) TestWriteFilesystemContentDriversTreeIdempotent(c *C)
+ 	}
+ }
+ 
+-func (s *contentTestSuite) TestWriteContainerMountUnitErofs(c *C) {
+-	restore := osutil.MockMountInfo("")
+-	defer restore()
+-
++func (s *contentTestSuite) writeContainerMountUnitErofs(c *C, mountPoint, mountSource, fsType string) error {
+ 	cpi := snap.MinimalSnapContainerPlaceInfo("pc-kernel", snap.R(111))
+-
+-	// a fake EROFS header is enough, only the container type is detected
+-	blob := cpi.MountFile()
+-	c.Assert(os.MkdirAll(filepath.Dir(blob), 0755), IsNil)
+-	content := make([]byte, 1024+4)
+-	copy(content[1024:], []byte{0xe2, 0xe1, 0xf5, 0xe0})
+-	c.Assert(os.WriteFile(blob, content, 0644), IsNil)
+-
+ 	destRoot := c.MkDir()
+-	c.Assert(install.WriteContainerMountUnit(destRoot, cpi), IsNil)
++	restore := osutil.MockMountInfo(fmt.Sprintf(
++		"42 1 8:1 / %s rw,relatime - %s %s ro\n", mountPoint, fsType, mountSource))
++	defer restore()
++	err := install.WriteContainerMountUnit(destRoot, cpi, mountPoint)
++	if err != nil {
++		return err
++	}
+ 
+ 	whereDir := dirs.StripRootDir(cpi.MountDir())
+ 	unitFileName := systemd.EscapeUnitNamePath(whereDir) + ".mount"
+@@ -578,6 +590,42 @@ LazyUnmount=yes
+ WantedBy=snapd.mounts.target
+ WantedBy=multi-user.target
+ `, cpi.MountDescription(), dirs.StripRootDir(cpi.MountFile()), whereDir))
++	return nil
++}
++
++func (s *contentTestSuite) TestWriteContainerMountUnitErofs(c *C) {
++	// a kernel EROFS mount: the type comes from the filesystem type
++	mountPoint := c.MkDir()
++	c.Assert(s.writeContainerMountUnitErofs(c, mountPoint, "/dev/loop0", "erofs"), IsNil)
++
++	// a file-backed EROFS mount (or an erofsfuse one): the blob is
++	// sniffed, which is authoritative
++	blob := filepath.Join(c.MkDir(), "pc-kernel_111.snap")
++	content := make([]byte, 1024+4)
++	copy(content[1024:], []byte{0xe2, 0xe1, 0xf5, 0xe0})
++	c.Assert(os.WriteFile(blob, content, 0644), IsNil)
++	c.Assert(s.writeContainerMountUnitErofs(c, mountPoint, blob, "fuse.erofsfuse"), IsNil)
++}
++
++func (s *contentTestSuite) TestWriteContainerMountUnitUnknown(c *C) {
++	cpi := snap.MinimalSnapContainerPlaceInfo("pc-kernel", snap.R(111))
++	mountPoint := c.MkDir()
++
++	// no mount at the given path at all
++	restore := osutil.MockMountInfo("")
++	defer restore()
++	err := install.WriteContainerMountUnit(c.MkDir(), cpi, mountPoint)
++	c.Check(err, ErrorMatches, `cannot determine the container format of the snap mounted at .*`)
++
++	// a mount whose type and source are not recognisable
++	restore()
++	notAContainer := filepath.Join(c.MkDir(), "garbage")
++	c.Assert(os.WriteFile(notAContainer, []byte("not a snap"), 0644), IsNil)
++	restore = osutil.MockMountInfo(fmt.Sprintf(
++		"42 1 8:1 / %s rw,relatime - ext4 %s ro\n", mountPoint, notAContainer))
++	defer restore()
++	err = install.WriteContainerMountUnit(c.MkDir(), cpi, mountPoint)
++	c.Check(err, ErrorMatches, `cannot determine the container format of the snap mounted at .*`)
+ }
+ 
+ func (s *contentTestSuite) TestWriteFilesystemContentUnmountErrHandling(c *C) {
+diff --git a/image/preseed/preseed_linux.go b/image/preseed/preseed_linux.go
+index 01a3c17835..cc5c179e76 100644
+--- a/image/preseed/preseed_linux.go
++++ b/image/preseed/preseed_linux.go
+@@ -496,14 +496,18 @@ func mountSnapdSnap(rootDir string, coreSnapPath string) (cleanup func(), err er
+ 		}
+ 	}
+ 
+-	// Mount the snap with the filesystem type of its container. If the
+-	// container type cannot be detected, assume squashfs as this is what
+-	// was always done.
++	// Mount the snap with the filesystem type of its container. A
++	// container that exists but whose format cannot be recognised is an
++	// error; only a container that is not there at all (as happens with
++	// some test fixtures) keeps the historical squashfs default.
+ 	fstype, fsopts := squashfs.FsType()
+ 	containerFsType, err := snapfile.MountFsType(coreSnapPath)
+ 	if err != nil {
+-		logger.Debugf("cannot determine the container format of %q, assuming squashfs: %v", coreSnapPath, err)
+-	} else if containerFsType != "" {
++		if !os.IsNotExist(err) {
++			return nil, err
++		}
++		logger.Noticef("container %q is not present, assuming squashfs", coreSnapPath)
++	} else if containerFsType == "erofs" {
+ 		fstype, fsopts, err = systemd.HostFsTypeAndMountOptions(containerFsType)
+ 		if err != nil {
+ 			return nil, err
+diff --git a/image/preseed/preseed_test.go b/image/preseed/preseed_test.go
+index 2fae24b102..4a029e28aa 100644
+--- a/image/preseed/preseed_test.go
++++ b/image/preseed/preseed_test.go
+@@ -354,6 +354,31 @@ func (s *preseedSuite) TestCreatePreseedArtifact(c *C) {
+ 	})
+ }
+ 
++// TestMountSnapdSnapUnknownContainer checks that a container that exists but
++// whose format cannot be recognised is an error, instead of being mounted as
++// squashfs, while a container that is not there keeps the old default.
++func (s *preseedSuite) TestMountSnapdSnapUnknownContainer(c *C) {
++	dirs.SetRootDir(c.MkDir())
++	s.AddCleanup(selinux.MockIsEnabled(func() (bool, error) { return false, nil }))
++
++	mockMount := testutil.MockCommand(c, "mount", "")
++	defer mockMount.Restore()
++	mockUmount := testutil.MockCommand(c, "umount", "")
++	defer mockUmount.Restore()
++
++	snapPath := filepath.Join(c.MkDir(), "snapd_1.snap")
++	c.Assert(os.WriteFile(snapPath, []byte("not a snap container"), 0644), IsNil)
++	_, err := preseed.MountSnapdSnap(c.MkDir(), snapPath)
++	c.Assert(err, ErrorMatches, `cannot determine the container format of .*`)
++	c.Check(mockMount.Calls(), HasLen, 0)
++
++	// a missing container is a fixture: keep the squashfs default
++	_, err = preseed.MountSnapdSnap(c.MkDir(), filepath.Join(c.MkDir(), "missing_1.snap"))
++	c.Assert(err, IsNil)
++	c.Assert(mockMount.Calls(), HasLen, 1)
++	c.Check(mockMount.Calls()[0][1:3], DeepEquals, []string{"-t", "squashfs"})
++}
++
+ func (s *preseedSuite) TestMountSnapdSnapContainerTypes(c *C) {
+ 	dirs.SetRootDir(c.MkDir())
+ 	s.AddCleanup(selinux.MockIsEnabled(func() (bool, error) { return false, nil }))
+diff --git a/overlord/snapstate/snapmgr.go b/overlord/snapstate/snapmgr.go
+index 39ec918fdc..0300bb4d53 100644
+--- a/overlord/snapstate/snapmgr.go
++++ b/overlord/snapstate/snapmgr.go
+@@ -1520,10 +1520,16 @@ func (m *SnapManager) ensureMountsUpdated() error {
+ 			// the type of the mount unit
+ 			fstype, err := snapfile.MountFsType(info.MountFile())
+ 			if err != nil {
+-				// The container may not be readable from here. Fall
+-				// back to the type used before EROFS support, as a
+-				// mount of an unreadable snap cannot work anyway.
+-				logger.Debugf("cannot determine container format of %q, assuming squashfs: %v", info.MountFile(), err)
++				// A container that is not there at all (test
++				// fixtures, or a seed that has not been copied
++				// yet) keeps the historical squashfs default. A
++				// container that exists but cannot be recognised
++				// is an error: guessing the wrong type would
++				// write a mount unit that cannot work.
++				if !os.IsNotExist(err) {
++					return err
++				}
++				logger.Noticef("container %q is not present, assuming squashfs", info.MountFile())
+ 				fstype = "squashfs"
+ 			}
+ 			// Ensure mount files, but do not restart mount units
+diff --git a/snap/snapfile/snapfile.go b/snap/snapfile/snapfile.go
+index 6dcebcbe8b..748ec58a3e 100644
+--- a/snap/snapfile/snapfile.go
++++ b/snap/snapfile/snapfile.go
+@@ -92,7 +92,14 @@ func notSnapErrorDetails(path string) error {
+ // returned, as such snaps are bind mounted and their filesystem type is not
+ // used.
+ func MountFsType(path string) (string, error) {
+-	if fi, err := os.Stat(path); err == nil && fi.IsDir() {
++	fi, err := os.Stat(path)
++	if err != nil {
++		// Return the stat error so that callers can tell a container
++		// that is not there (os.IsNotExist) from one whose format they
++		// must not guess.
++		return "", err
++	}
++	if fi.IsDir() {
+ 		return "", nil
+ 	}
+ 	if squashfs.FileHasSquashfsHeader(path) {
+diff --git a/snap/snapfile/snapfile_test.go b/snap/snapfile/snapfile_test.go
+index 83d9146701..57f5882ab8 100644
+--- a/snap/snapfile/snapfile_test.go
++++ b/snap/snapfile/snapfile_test.go
+@@ -302,7 +302,9 @@ func (s *snapFileTestSuite) TestMountFsTypeUnknown(c *C) {
+ 		c.Check(err, ErrorMatches, fmt.Sprintf(`cannot determine the container format of %q`, p), Commentf(name))
+ 	}
+ 
+-	// a path that does not exist has no container format either
++	// a path that does not exist is reported as not-exist, so that
++	// callers can tell it apart from a container of an unknown format
+ 	_, err := snapfile.MountFsType(filepath.Join(dir, "nope"))
+-	c.Assert(err, ErrorMatches, `cannot determine the container format of .*`)
++	c.Assert(err, NotNil)
++	c.Assert(os.IsNotExist(err), Equals, true)
+ }
+diff --git a/snap/snaptest/snaptest.go b/snap/snaptest/snaptest.go
+index d24904bc86..b7796786e2 100644
+--- a/snap/snaptest/snaptest.go
++++ b/snap/snaptest/snaptest.go
+@@ -66,13 +66,19 @@ func mockSnap(c *check.C, instanceName, yamlText string, sideInfo *snap.SideInfo
+ 	err = os.WriteFile(filepath.Join(metaDir, "snap.yaml"), []byte(yamlText), 0644)
+ 	c.Assert(err, check.IsNil)
+ 
+-	// Write the .snap to disk
++	// Write the .snap to disk. The content is not a usable container, but
++	// it starts with a squashfs magic so that code which looks at the
++	// container type of an installed snap (mount units) sees the format
++	// that all real snaps had when these fixtures were introduced.
+ 	err = os.MkdirAll(filepath.Dir(snapInfo.MountFile()), 0755)
+ 	c.Assert(err, check.IsNil)
+ 	snapContents := fmt.Sprintf("%s-%s-%s", sideInfo.RealName, sideInfo.SnapID, sideInfo.Revision)
+-	err = os.WriteFile(snapInfo.MountFile(), []byte(snapContents), 0644)
++	content := make([]byte, 4096)
++	copy(content, []byte("hsqs"))
++	copy(content[len("hsqs"):], snapContents)
++	err = os.WriteFile(snapInfo.MountFile(), content, 0644)
+ 	c.Assert(err, check.IsNil)
+-	snapInfo.Size = int64(len(snapContents))
++	snapInfo.Size = int64(len(content))
+ 
+ 	return snapInfo
+ }

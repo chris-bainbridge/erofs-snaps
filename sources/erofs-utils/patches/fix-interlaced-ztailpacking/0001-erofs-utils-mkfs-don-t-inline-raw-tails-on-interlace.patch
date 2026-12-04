@@ -1,0 +1,54 @@
+From c0c5e37b23392cc7e5f6884ffd6818abdbb05baf Mon Sep 17 00:00:00 2001
+From: Chris Bainbridge <chris.bainbridge@canonical.com>
+Date: Wed, 2 Dec 2026 02:45:17 +0000
+Subject: [PATCH 1/2] erofs-utils: mkfs: don't inline raw tails on interlaced
+ inodes
+
+With -Efragments, mkfs sets Z_EROFS_ADVISE_INTERLACED_PCLUSTER on every
+compressed inode, including the packed inode.  If -Eztailpacking is
+also enabled and the packed inode's own tail has no compression gain,
+the no-gain branch inlined the tail bytes verbatim and marked the tail
+extent raw.  The resulting EOF lcluster is a plain extent carrying
+inline (ztailpacking) data on an interlaced inode: interlaced plain
+pclusters are block-aligned and rotated by the logical cluster offset
+on disk, while inline tail data is contiguous, so the combination is
+not representable.
+
+fsck.erofs and dump.erofs decoded such a tail with the interlaced
+layout and returned wrong bytes (fsck still exited 0), and kernels
+without the interlaced/ztailpacking map fix would read out of bounds
+of the inline data page.
+
+Write such tails out as normal uncompressed extents instead, exactly
+like -Efragments without -Eztailpacking already does.  Compressed
+inline tails are unaffected, since their head lclusters are HEAD
+types and the interlaced layout only applies to plain ones.
+
+Signed-off-by: Chris Bainbridge <chris.bainbridge@canonical.com>
+---
+ lib/compress.c | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/lib/compress.c b/lib/compress.c
+index fac15b5..b7d698f 100644
+--- a/lib/compress.c
++++ b/lib/compress.c
+@@ -651,7 +651,17 @@ retry_aligned:
+ 
+ 	/* check if there is enough gain to keep the compressed data */
+ 	if (ret < 0 || ret * h->compress_threshold / 100 >= e->length) {
+-		if (may_inline && len < blksz) {
++		/*
++		 * Interlaced uncompressed pclusters are block-aligned and
++		 * rotated by the logical cluster offset on disk, while
++		 * inline tail-packing data is always contiguous, so the
++		 * interlaced layout cannot describe inline tails (the
++		 * kernel decodes inline data in the shifted layout
++		 * regardless).  Write such tails out as normal
++		 * uncompressed extents instead.
++		 */
++		if (may_inline && len < blksz &&
++		    !(inode->z_advise & Z_EROFS_ADVISE_INTERLACED_PCLUSTER)) {
+ 			ret = z_erofs_fill_inline_data(inode,
+ 					ctx->queue + ctx->head, len, true);
+ 			if (ret < 0)

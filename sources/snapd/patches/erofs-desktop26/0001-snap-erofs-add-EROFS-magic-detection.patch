@@ -1,0 +1,108 @@
+From b8286103b7c04c8f983598cda2796c8941e11293 Mon Sep 17 00:00:00 2001
+From: Chris Bainbridge <chris.bainbridge@canonical.com>
+Date: Sun, 29 Nov 2026 16:00:43 +0000
+Subject: [PATCH 01/25] snap/erofs: add EROFS magic detection
+
+Add FileHasErofsHeader, which detects an EROFS image by reading the
+superblock magic (0xE0F5E1E2, little endian) at offset 1024. Unlike a
+statfs(2) based check this detects the image contents, so it works for a
+snap file stored on any filesystem.
+
+The magic is at offset 1024 because the first 1024 bytes of an EROFS
+image are an unused boot area, so it cannot collide with the squashfs
+"hsqs" magic at offset 0.
+
+(cherry picked from commit 06d4720c418e8077864e85e2c92b55068bd04030)
+(cherry picked from commit 03a6647f4cacdebf48e784cd3702e3b5cbb93f08)
+(cherry picked from commit 01d8b0c60c10c9dfc5ae4d0ae67f851a6bf6f100)
+---
+ snap/erofs/erofs.go | 80 +++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 80 insertions(+)
+ create mode 100644 snap/erofs/erofs.go
+
+diff --git a/snap/erofs/erofs.go b/snap/erofs/erofs.go
+new file mode 100644
+index 0000000000..76bcd4ba5b
+--- /dev/null
++++ b/snap/erofs/erofs.go
+@@ -0,0 +1,80 @@
++// -*- Mode: Go; indent-tabs-mode: t -*-
++
++/*
++ * Copyright (C) 2026 Canonical Ltd
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 3 as
++ * published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ *
++ */
++
++package erofs
++
++import (
++	"bytes"
++	"os"
++)
++
++const (
++	// MagicOffset is the offset of the EROFS superblock magic in an EROFS
++	// image. The first 1024 bytes are a boot area that unused by EROFS, so
++	// the superblock starts at the same offset a boot sector would end.
++	// https://www.kernel.org/doc/html/latest/filesystems/erofs.html
++	MagicOffset = 1024
++)
++
++// magic is the EROFS superblock magic, i.e. the little-endian encoding of
++// EROFS_SUPER_MAGIC_V1 (0xE0F5E1E2).
++var magic = []byte{0xe2, 0xe1, 0xf5, 0xe0}
++
++// FileHasErofsHeader returns whether the file at path starts with an EROFS
++// superblock. It returns false if the file is too short, cannot be read or is
++// a directory.
++func FileHasErofsHeader(path string) bool {
++	f, err := os.Open(path)
++	if err != nil {
++		return false
++	}
++	defer f.Close()
++
++	header := make([]byte, len(magic))
++	if _, err := f.ReadAt(header, MagicOffset); err != nil {
++		return false
++	}
++
++	return bytes.Equal(header, magic)
++}
++
++// Snap is the EROFS based snap.
++type Snap struct {
++	path string
++}
++
++// New returns a new EROFS snap.
++func New(snapPath string) *Snap {
++	return &Snap{path: snapPath}
++}
++
++// Path returns the path of the backing file.
++func (s *Snap) Path() string {
++	return s.path
++}
++
++// Size returns the size of an EROFS snap.
++func (s *Snap) Size() (int64, error) {
++	st, err := os.Stat(s.path)
++	if err != nil {
++		return 0, err
++	}
++
++	return st.Size(), nil
++}

@@ -1,0 +1,131 @@
+From b8e88efd9e8db669d6ee1952f3cb39b72ecdbd20 Mon Sep 17 00:00:00 2001
+From: Chris Bainbridge <chris.bainbridge@canonical.com>
+Date: Sun, 29 Nov 2026 16:09:17 +0000
+Subject: [PATCH 06/27] snap/snapfile: add MountFsType helper
+
+Add MountFsType, which reports the filesystem type needed to mount a
+snap container by reading its magic. It returns "squashfs" or "erofs"
+for container files and the empty string for a snap directory, which is
+bind mounted so the type is not used.
+
+This lets callers that only have a path (mount unit creation, seeding)
+pick the right Type= for the mount unit without opening the container.
+
+(cherry picked from commit 0b7b48b44b78e3b204c8ca59b2d68e68a08298c4)
+---
+ snap/snapfile/snapfile.go      | 20 ++++++++++
+ snap/snapfile/snapfile_test.go | 73 ++++++++++++++++++++++++++++++++++
+ 2 files changed, 93 insertions(+)
+
+diff --git a/snap/snapfile/snapfile.go b/snap/snapfile/snapfile.go
+index dfdc830945..6dcebcbe8b 100644
+--- a/snap/snapfile/snapfile.go
++++ b/snap/snapfile/snapfile.go
+@@ -84,6 +84,26 @@ func notSnapErrorDetails(path string) error {
+ 	return fmt.Errorf("file %q is invalid (header %v %q)", path, header, header)
+ }
+ 
++// MountFsType returns the filesystem type needed to mount the snap container
++// at the given path. It returns "squashfs" or "erofs" depending on the
++// container format, which is detected by reading the container magic.
++//
++// For a snap directory (a snap opened with "snap try") the empty string is
++// returned, as such snaps are bind mounted and their filesystem type is not
++// used.
++func MountFsType(path string) (string, error) {
++	if fi, err := os.Stat(path); err == nil && fi.IsDir() {
++		return "", nil
++	}
++	if squashfs.FileHasSquashfsHeader(path) {
++		return "squashfs", nil
++	}
++	if erofs.FileHasErofsHeader(path) {
++		return "erofs", nil
++	}
++	return "", fmt.Errorf("cannot determine the container format of %q", path)
++}
++
+ // Open opens a given snap file with the right backend.
+ func Open(path string) (snap.Container, error) {
+ 	for _, h := range formatHandlers {
+diff --git a/snap/snapfile/snapfile_test.go b/snap/snapfile/snapfile_test.go
+index 6b52bce8cb..83d9146701 100644
+--- a/snap/snapfile/snapfile_test.go
++++ b/snap/snapfile/snapfile_test.go
+@@ -233,3 +233,76 @@ func (s *snapFileTestSuite) TestOpenSquashfsIsNotErofs(c *C) {
+ 	c.Check(sn, FitsTypeOf, squashfs.New(snFilename))
+ 	c.Check(erofs.FileHasErofsHeader(snFilename), Equals, false)
+ }
++
++func (s *snapFileTestSuite) TestMountFsTypeSquashfs(c *C) {
++	if _, err := exec.LookPath("mksquashfs"); err != nil {
++		c.Skip("mksquashfs not available")
++	}
++
++	tmp := c.MkDir()
++	err := os.MkdirAll(filepath.Join(tmp, "meta"), 0755)
++	c.Assert(err, IsNil)
++	err = os.WriteFile(filepath.Join(tmp, "meta", "snap.yaml"), []byte("name: foo"), 0644)
++	c.Assert(err, IsNil)
++
++	snFilename := filepath.Join(c.MkDir(), "foo.snap")
++	err = squashfs.New(snFilename).Build(tmp, &squashfs.BuildOpts{SnapType: "app"})
++	c.Assert(err, IsNil)
++
++	fstype, err := snapfile.MountFsType(snFilename)
++	c.Assert(err, IsNil)
++	c.Check(fstype, Equals, "squashfs")
++}
++
++func (s *snapFileTestSuite) TestMountFsTypeErofs(c *C) {
++	if _, err := exec.LookPath("mkfs.erofs"); err != nil {
++		c.Skip("mkfs.erofs not available")
++	}
++
++	tmp := c.MkDir()
++	err := os.MkdirAll(filepath.Join(tmp, "meta"), 0755)
++	c.Assert(err, IsNil)
++	err = os.WriteFile(filepath.Join(tmp, "meta", "snap.yaml"), []byte("name: foo"), 0644)
++	c.Assert(err, IsNil)
++
++	snFilename := filepath.Join(c.MkDir(), "foo.snap")
++	buildSn := erofs.New(snFilename)
++	err = buildSn.Build(tmp, &erofs.BuildOpts{SnapType: "app"})
++	c.Assert(err, IsNil)
++	defer buildSn.Close()
++
++	fstype, err := snapfile.MountFsType(snFilename)
++	c.Assert(err, IsNil)
++	c.Check(fstype, Equals, "erofs")
++}
++
++func (s *snapFileTestSuite) TestMountFsTypeSnapDir(c *C) {
++	// snap directories are bind mounted, so no container type is reported
++	fstype, err := snapfile.MountFsType(c.MkDir())
++	c.Assert(err, IsNil)
++	c.Check(fstype, Equals, "")
++}
++
++func (s *snapFileTestSuite) TestMountFsTypeUnknown(c *C) {
++	dir := c.MkDir()
++
++	data := map[string][]byte{
++		"garbage": []byte("some random data, not a snap"),
++		"empty":   {},
++		// magic truncated by one byte is not enough
++		"truncated": append(make([]byte, erofs.MagicOffset), 0xe2, 0xe1, 0xf5),
++		// the erofs magic at the wrong offset does not count either
++		"wrong-offset": append([]byte{0xe2, 0xe1, 0xf5, 0xe0}, make([]byte, 2048)...),
++	}
++	for name, content := range data {
++		p := filepath.Join(dir, name)
++		err := os.WriteFile(p, content, 0644)
++		c.Assert(err, IsNil, Commentf(name))
++		_, err = snapfile.MountFsType(p)
++		c.Check(err, ErrorMatches, fmt.Sprintf(`cannot determine the container format of %q`, p), Commentf(name))
++	}
++
++	// a path that does not exist has no container format either
++	_, err := snapfile.MountFsType(filepath.Join(dir, "nope"))
++	c.Assert(err, ErrorMatches, `cannot determine the container format of .*`)
++}

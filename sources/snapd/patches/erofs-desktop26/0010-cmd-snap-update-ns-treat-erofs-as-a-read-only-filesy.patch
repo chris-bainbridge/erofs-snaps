@@ -1,0 +1,121 @@
+From 69761919ac7643e55c33dd5c2694ce576f1c3f4a Mon Sep 17 00:00:00 2001
+From: Chris Bainbridge <chris.bainbridge@canonical.com>
+Date: Sun, 29 Nov 2026 16:14:17 +0000
+Subject: [PATCH 10/25] cmd/snap-update-ns: treat erofs as a read-only
+ filesystem
+
+Add the EROFS superblock magic and handle it in the same places as the
+squashfs magic: isReadOnly() considers an erofs mount read-only (it is
+always, even if the mount flags do not say so), and removal of layout
+placeholders inside an erofs snap tree is skipped instead of relying on
+the EROFS errno from unlink/rmdir.
+
+(cherry picked from commit e0a17ed1879994d4fd9f7981d0b86f76b282d723)
+(cherry picked from commit 503e35127975772d0709baef51b8f7a15f53449c)
+(cherry picked from commit 54bdcaa3167de5c1c2226a5872d11104808097f1)
+---
+ cmd/snap-update-ns/change.go           |  8 +++++---
+ cmd/snap-update-ns/change_test.go      | 19 +++++++++++++++++++
+ cmd/snap-update-ns/trespassing.go      |  2 +-
+ cmd/snap-update-ns/trespassing_test.go |  7 +++++++
+ cmd/snap-update-ns/utils.go            |  2 ++
+ 5 files changed, 34 insertions(+), 4 deletions(-)
+
+diff --git a/cmd/snap-update-ns/change.go b/cmd/snap-update-ns/change.go
+index 1e186c59ea..54dc3d8f06 100644
+--- a/cmd/snap-update-ns/change.go
++++ b/cmd/snap-update-ns/change.go
+@@ -463,14 +463,16 @@ func (c *Change) DoPerform(as *Assumptions) error {
+ 			}
+ 			defer sysClose(fd)
+ 
+-			// Don't attempt to remove anything from squashfs.
+-			// Note that this is not a perfect check and we also handle EROFS below.
++			// Don't attempt to remove anything from a read-only snap
++			// container (squashfs or erofs).
++			// Note that this is not a perfect check and we also handle the
++			// EROFS errno below.
+ 			var statfsBuf syscall.Statfs_t
+ 			err = sysFstatfs(fd, &statfsBuf)
+ 			if err != nil {
+ 				return err
+ 			}
+-			if statfsBuf.Type == SquashfsMagic {
++			if statfsBuf.Type == SquashfsMagic || statfsBuf.Type == ErofsMagic {
+ 				return nil
+ 			}
+ 
+diff --git a/cmd/snap-update-ns/change_test.go b/cmd/snap-update-ns/change_test.go
+index 35da667ec8..ea27089ef0 100644
+--- a/cmd/snap-update-ns/change_test.go
++++ b/cmd/snap-update-ns/change_test.go
+@@ -2106,6 +2106,25 @@ func (s *changeSuite) TestPerformFileBindUnmountOnSquashfs(c *C) {
+ 	c.Assert(synth, HasLen, 0)
+ }
+ 
++// Change.Perform wants to unmount a file bind mount made on empty erofs placeholder.
++func (s *changeSuite) TestPerformFileBindUnmountOnErofs(c *C) {
++	s.sys.InsertFstatfsResult(`fstatfs 4 <ptr>`, syscall.Statfs_t{Type: update.ErofsMagic})
++	s.sys.InsertFstatResult(`fstat 4 <ptr>`, syscall.Stat_t{Size: 0})
++	chg := &update.Change{Action: update.Unmount, Entry: osutil.MountEntry{Name: "/source", Dir: "/target", Options: []string{"bind", "x-snapd.kind=file"}}}
++	synth, err := chg.Perform(s.as)
++	c.Assert(err, IsNil)
++	c.Assert(s.sys.RCalls(), testutil.SyscallsEqual, []testutil.CallResultError{
++		{C: `unmount "/target" UMOUNT_NOFOLLOW`},
++		{C: `open "/" O_NOFOLLOW|O_CLOEXEC|O_DIRECTORY|O_PATH 0`, R: 3},
++		{C: `openat 3 "target" O_NOFOLLOW|O_CLOEXEC|O_PATH 0`, R: 4},
++		{C: `fstat 4 <ptr>`, R: syscall.Stat_t{}},
++		{C: `close 3`},
++		{C: `fstatfs 4 <ptr>`, R: syscall.Statfs_t{Type: update.ErofsMagic}},
++		{C: `close 4`},
++	})
++	c.Assert(synth, HasLen, 0)
++}
++
+ // Change.Perform wants to unmount a file bind mount made on non-empty ext4 placeholder.
+ func (s *changeSuite) TestPerformFileBindUnmountOnExt4NonEmpty(c *C) {
+ 	s.sys.InsertFstatfsResult(`fstatfs 4 <ptr>`, syscall.Statfs_t{Type: update.Ext4Magic})
+diff --git a/cmd/snap-update-ns/trespassing.go b/cmd/snap-update-ns/trespassing.go
+index 7c938024e8..74910cecfc 100644
+--- a/cmd/snap-update-ns/trespassing.go
++++ b/cmd/snap-update-ns/trespassing.go
+@@ -262,7 +262,7 @@ func isReadOnly(dirName string, fsData *syscall.Statfs_t) bool {
+ 	}
+ 	// If something is a known read-only file-system then it is safe.
+ 	// Older copies of snapd were not mounting squashfs as read only.
+-	if fsData.Type == SquashfsMagic {
++	if fsData.Type == SquashfsMagic || fsData.Type == ErofsMagic {
+ 		return true
+ 	}
+ 	return false
+diff --git a/cmd/snap-update-ns/trespassing_test.go b/cmd/snap-update-ns/trespassing_test.go
+index fe55853a60..0a3201cfbe 100644
+--- a/cmd/snap-update-ns/trespassing_test.go
++++ b/cmd/snap-update-ns/trespassing_test.go
+@@ -410,6 +410,13 @@ func (s *trespassingSuite) TestIsReadOnlySquashfsMountedRw(c *C) {
+ 	c.Assert(result, Equals, true)
+ }
+ 
++func (s *trespassingSuite) TestIsReadOnlyErofsMountedRw(c *C) {
++	path := "/some/path"
++	statfs := &syscall.Statfs_t{Type: update.ErofsMagic}
++	result := update.IsReadOnly(path, statfs)
++	c.Assert(result, Equals, true)
++}
++
+ func (s *trespassingSuite) TestIsReadOnlyExt4MountedRw(c *C) {
+ 	path := "/some/path"
+ 	statfs := &syscall.Statfs_t{Type: update.Ext4Magic}
+diff --git a/cmd/snap-update-ns/utils.go b/cmd/snap-update-ns/utils.go
+index 4fde90a9bf..28b9847929 100644
+--- a/cmd/snap-update-ns/utils.go
++++ b/cmd/snap-update-ns/utils.go
+@@ -39,6 +39,8 @@ const (
+ 	StReadOnly = 1
+ 	// SquashfsMagic is the equivalent of SQUASHFS_MAGIC
+ 	SquashfsMagic = 0x73717368
++	// ErofsMagic is the equivalent of EROFS_SUPER_MAGIC_V1
++	ErofsMagic = 0xE0F5E1E2
+ 	// Ext4Magic is the equivalent of EXT4_SUPER_MAGIC
+ 	Ext4Magic = 0xef53
+ 	// TmpfsMagic is the equivalent of TMPFS_MAGIC

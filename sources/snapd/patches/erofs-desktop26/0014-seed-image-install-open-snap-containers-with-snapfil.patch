@@ -1,0 +1,540 @@
+From 3541489e8af9caedded9b5548693639aa3951d93 Mon Sep 17 00:00:00 2001
+From: Chris Bainbridge <chris.bainbridge@canonical.com>
+Date: Sun, 29 Nov 2026 16:27:02 +0000
+Subject: [PATCH 14/25] seed,image,install: open snap containers with snapfile
+
+The image build, the preseed setup, the seeding code and the preseed
+container handlers constructed squashfs containers directly, so an EROFS
+gadget, kernel or snapd snap could not be unpacked or read.
+
+Open the containers with snapfile.Open instead, which detects the format
+from the file magic, and handle the new error. The preseed mount of the
+core/snapd snap now mounts EROFS images as erofs; if the container type
+cannot be determined squashfs is assumed, as before.
+
+Tests build real EROFS containers when mkfs.erofs is available, and the
+squashfs behaviour is unchanged.
+
+(cherry picked from commit 163c9597511cffe0c1b34af3e816305ffcc18556)
+(cherry picked from commit cfe2243099b1c22e3933ff6ccf6b16027ed9697e)
+(cherry picked from commit e407224c4c938c32a18578d23d53c67071dbf775)
+---
+ image/export_test.go             |   1 +
+ image/image_linux.go             |   8 ++-
+ image/image_test.go              |  29 +++++++++
+ image/preseed/export_test.go     |   1 +
+ image/preseed/preseed_linux.go   |  11 ++++
+ image/preseed/preseed_test.go    |  60 ++++++++++++++++++
+ overlord/install/export_test.go  |   6 ++
+ overlord/install/install.go      |  18 ++++--
+ overlord/install/preseed_test.go | 102 +++++++++++++++++++++++++++++++
+ seed/seedwriter/writer.go        |  14 ++++-
+ seed/seedwriter/writer_test.go   |  50 +++++++++++++++
+ 11 files changed, 288 insertions(+), 12 deletions(-)
+ create mode 100644 overlord/install/preseed_test.go
+
+diff --git a/image/export_test.go b/image/export_test.go
+index c04b2728e5..e123c63c64 100644
+--- a/image/export_test.go
++++ b/image/export_test.go
+@@ -36,6 +36,7 @@ var (
+ 
+ var (
+ 	WriteResolvedContent = writeResolvedContent
++	UnpackSnap           = unpackSnap
+ )
+ 
+ func MockWriteResolvedContent(f func(prepareImageDir string, info *gadget.Info, gadgetRoot, kernelRoot string) error) (restore func()) {
+diff --git a/image/image_linux.go b/image/image_linux.go
+index 44f07f7e02..395814556f 100644
+--- a/image/image_linux.go
++++ b/image/image_linux.go
+@@ -49,7 +49,6 @@ import (
+ 	"github.com/snapcore/snapd/snap"
+ 	"github.com/snapcore/snapd/snap/naming"
+ 	"github.com/snapcore/snapd/snap/snapfile"
+-	"github.com/snapcore/snapd/snap/squashfs"
+ 	"github.com/snapcore/snapd/sysconfig"
+ )
+ 
+@@ -232,8 +231,11 @@ func decodeModelAssertion(opts *Options) (*asserts.Model, error) {
+ func unpackSnap(gadgetFname, gadgetUnpackDir string) error {
+ 	// FIXME: jumping through layers here, we need to make
+ 	//        unpack part of the container interface (again)
+-	snap := squashfs.New(gadgetFname)
+-	return snap.Unpack("*", gadgetUnpackDir)
++	container, err := snapfile.Open(gadgetFname)
++	if err != nil {
++		return err
++	}
++	return container.Unpack("*", gadgetUnpackDir)
+ }
+ 
+ func installCloudConfig(rootDir, gadgetDir string) error {
+diff --git a/image/image_test.go b/image/image_test.go
+index c9df705d34..79ee5e6b50 100644
+--- a/image/image_test.go
++++ b/image/image_test.go
+@@ -24,6 +24,7 @@ import (
+ 	"context"
+ 	"fmt"
+ 	"os"
++	"os/exec"
+ 	"path"
+ 	"path/filepath"
+ 	"strconv"
+@@ -53,6 +54,7 @@ import (
+ 	"github.com/snapcore/snapd/seed/seedtest"
+ 	"github.com/snapcore/snapd/seed/seedwriter"
+ 	"github.com/snapcore/snapd/snap"
++	"github.com/snapcore/snapd/snap/erofs"
+ 	"github.com/snapcore/snapd/snap/naming"
+ 	"github.com/snapcore/snapd/snap/snaptest"
+ 	"github.com/snapcore/snapd/store"
+@@ -5731,3 +5733,30 @@ func (s *imageSuite) TestPrepareExtraAssertionsSystemUserGradeStrict(c *C) {
+ 	const passwordUser = false
+ 	s.testPrepareExtraAssertionsSystemUser(c, "signed", passwordUser)
+ }
++
++func (s *imageSuite) TestUnpackSnapErofs(c *C) {
++	if _, err := exec.LookPath("mkfs.erofs"); err != nil {
++		c.Skip("mkfs.erofs not available")
++	}
++
++	srcDir := c.MkDir()
++	err := os.MkdirAll(filepath.Join(srcDir, "meta"), 0755)
++	c.Assert(err, IsNil)
++	err = os.WriteFile(filepath.Join(srcDir, "meta", "gadget.yaml"),
++		[]byte("volumes:\n  pc:\n"), 0644)
++	c.Assert(err, IsNil)
++	err = os.WriteFile(filepath.Join(srcDir, "grub.conf"), []byte("set timeout=0\n"), 0644)
++	c.Assert(err, IsNil)
++
++	snapPath := filepath.Join(c.MkDir(), "pc_1.snap")
++	buildSn := erofs.New(snapPath)
++	defer buildSn.Close()
++	c.Assert(buildSn.Build(srcDir, &erofs.BuildOpts{SnapType: "gadget"}), IsNil)
++
++	unpackDir := c.MkDir()
++	err = image.UnpackSnap(snapPath, unpackDir)
++	c.Assert(err, IsNil)
++	c.Check(filepath.Join(unpackDir, "meta", "gadget.yaml"),
++		testutil.FileEquals, "volumes:\n  pc:\n")
++	c.Check(filepath.Join(unpackDir, "grub.conf"), testutil.FileEquals, "set timeout=0\n")
++}
+diff --git a/image/preseed/export_test.go b/image/preseed/export_test.go
+index cffd24a1da..b720a8eaf1 100644
+--- a/image/preseed/export_test.go
++++ b/image/preseed/export_test.go
+@@ -32,6 +32,7 @@ var (
+ 	ChooseTargetSnapdVersion = chooseTargetSnapdVersion
+ 	CreatePreseedArtifact    = createPreseedArtifact
+ 	RunUC20PreseedMode       = runUC20PreseedMode
++	MountSnapdSnap           = mountSnapdSnap
+ )
+ 
+ type PreseedCoreOptions = preseedCoreOptions
+diff --git a/image/preseed/preseed_linux.go b/image/preseed/preseed_linux.go
+index be573c1b4d..facdca0709 100644
+--- a/image/preseed/preseed_linux.go
++++ b/image/preseed/preseed_linux.go
+@@ -36,8 +36,10 @@ import (
+ 	"github.com/snapcore/snapd/osutil"
+ 	"github.com/snapcore/snapd/osutil/squashfs"
+ 	"github.com/snapcore/snapd/snap/naming"
++	"github.com/snapcore/snapd/snap/snapfile"
+ 	"github.com/snapcore/snapd/snapdtool"
+ 	"github.com/snapcore/snapd/strutil"
++	"github.com/snapcore/snapd/systemd"
+ 	"github.com/snapcore/snapd/timings"
+ )
+ 
+@@ -494,7 +496,16 @@ func mountSnapdSnap(rootDir string, coreSnapPath string) (cleanup func(), err er
+ 		}
+ 	}
+ 
++	// Mount the snap with the filesystem type of its container. If the
++	// container type cannot be detected, assume squashfs as this is what
++	// was always done.
+ 	fstype, fsopts := squashfs.FsType()
++	containerFsType, err := snapfile.MountFsType(coreSnapPath)
++	if err != nil {
++		logger.Debugf("cannot determine the container format of %q, assuming squashfs: %v", coreSnapPath, err)
++	} else if containerFsType == "erofs" {
++		fstype, fsopts = systemd.HostFsTypeAndMountOptions(containerFsType)
++	}
+ 	mountArgs := []string{"-t", fstype, "-o", strings.Join(fsopts, ","), coreSnapPath, where}
+ 	cmd := exec.Command("mount", mountArgs...)
+ 	if out, err := cmd.CombinedOutput(); err != nil {
+diff --git a/image/preseed/preseed_test.go b/image/preseed/preseed_test.go
+index 59a33023b5..2fae24b102 100644
+--- a/image/preseed/preseed_test.go
++++ b/image/preseed/preseed_test.go
+@@ -22,6 +22,7 @@ package preseed_test
+ import (
+ 	"fmt"
+ 	"os"
++	"os/exec"
+ 	"path/filepath"
+ 	"strings"
+ 	"testing"
+@@ -34,8 +35,11 @@ import (
+ 	"github.com/snapcore/snapd/image/preseed"
+ 	"github.com/snapcore/snapd/osutil"
+ 	"github.com/snapcore/snapd/osutil/squashfs"
++	"github.com/snapcore/snapd/sandbox/selinux"
+ 	"github.com/snapcore/snapd/seed"
+ 	"github.com/snapcore/snapd/snap"
++	"github.com/snapcore/snapd/snap/erofs"
++	snapSquashfs "github.com/snapcore/snapd/snap/squashfs"
+ 	"github.com/snapcore/snapd/testutil"
+ 	"github.com/snapcore/snapd/timings"
+ )
+@@ -349,3 +353,59 @@ func (s *preseedSuite) TestCreatePreseedArtifact(c *C) {
+ 			filepath.Join(writableDir, "system-data"), "--exclude", "/etc/bar/x*", "etc/bar/a", "baz/b"},
+ 	})
+ }
++
++func (s *preseedSuite) TestMountSnapdSnapContainerTypes(c *C) {
++	dirs.SetRootDir(c.MkDir())
++	s.AddCleanup(selinux.MockIsEnabled(func() (bool, error) { return false, nil }))
++
++	// build a snap container of the given type
++	buildContainer := func(fsType string) string {
++		srcDir := c.MkDir()
++		err := os.MkdirAll(filepath.Join(srcDir, "meta"), 0755)
++		c.Assert(err, IsNil)
++		err = os.WriteFile(filepath.Join(srcDir, "meta", "snap.yaml"),
++			[]byte("name: snapd\nversion: 1\ntype: snapd"), 0644)
++		c.Assert(err, IsNil)
++		path := filepath.Join(c.MkDir(), "snapd_1.snap")
++		switch fsType {
++		case "squashfs":
++			err = snapSquashfs.New(path).Build(srcDir, &snapSquashfs.BuildOpts{SnapType: "snapd"})
++			c.Assert(err, IsNil)
++		case "erofs":
++			if _, err := exec.LookPath("mkfs.erofs"); err != nil {
++				c.Skip("mkfs.erofs not available")
++			}
++			buildSn := erofs.New(path)
++			defer buildSn.Close()
++			err = buildSn.Build(srcDir, &erofs.BuildOpts{SnapType: "snapd"})
++			c.Assert(err, IsNil)
++		}
++		return path
++	}
++
++	for _, tc := range []struct {
++		fsType  string
++		options string
++	}{
++		{"squashfs", "ro,x-gdu.hide,x-gvfs-hide"},
++		{"erofs", "nodev,ro,x-gdu.hide,x-gvfs-hide"},
++	} {
++		snapPath := buildContainer(tc.fsType)
++		rootDir := c.MkDir()
++		mockMount := testutil.MockCommand(c, "mount", "")
++		mockUmount := testutil.MockCommand(c, "umount", "")
++
++		cleanup, err := preseed.MountSnapdSnap(rootDir, snapPath)
++		c.Assert(err, IsNil, Commentf(tc.fsType))
++		c.Check(mockMount.Calls(), DeepEquals, [][]string{{
++			"mount", "-t", tc.fsType, "-o", tc.options,
++			snapPath, filepath.Join(rootDir, "/tmp/snapd-preseed"),
++		}}, Commentf(tc.fsType))
++
++		cleanup()
++		c.Check(mockUmount.Calls(), HasLen, 1)
++
++		mockMount.Restore()
++		mockUmount.Restore()
++	}
++}
+diff --git a/overlord/install/export_test.go b/overlord/install/export_test.go
+index 39bd0fb195..f921a975f1 100644
+--- a/overlord/install/export_test.go
++++ b/overlord/install/export_test.go
+@@ -35,6 +35,12 @@ var (
+ 	PreinstallCheckSupportedWithEnvFallback = preinstallCheckSupportedWithEnvFallback
+ )
+ 
++type PreseedSnapHandler = preseedSnapHandler
++
++func NewPreseedSnapHandler(writableDir string) *PreseedSnapHandler {
++	return &preseedSnapHandler{writableDir: writableDir}
++}
++
+ func MockPreinstallCheckTimeout(tm time.Duration) (restore func()) {
+ 	old := preinstallCheckTimeout
+ 	preinstallCheckTimeout = tm
+diff --git a/overlord/install/install.go b/overlord/install/install.go
+index 60759fe4b5..470489235f 100644
+--- a/overlord/install/install.go
++++ b/overlord/install/install.go
+@@ -51,7 +51,7 @@ import (
+ 	"github.com/snapcore/snapd/seed"
+ 	"github.com/snapcore/snapd/snap"
+ 	"github.com/snapcore/snapd/snap/naming"
+-	"github.com/snapcore/snapd/snap/squashfs"
++	"github.com/snapcore/snapd/snap/snapfile"
+ 	"github.com/snapcore/snapd/strutil"
+ 	"github.com/snapcore/snapd/sysconfig"
+ 	"github.com/snapcore/snapd/timings"
+@@ -1057,9 +1057,12 @@ func (p *preseedSnapHandler) HandleUnassertedContainer(cpi snap.ContainerPlaceIn
+ 	targetPath := filepath.Join(p.writableDir, cpi.MountFile())
+ 	mountDir := filepath.Join(p.writableDir, cpi.MountDir())
+ 
+-	sq := squashfs.New(path)
++	container, err := snapfile.Open(path)
++	if err != nil {
++		return "", fmt.Errorf("cannot open snap %q: %v", cpi.ContainerName(), err)
++	}
+ 	opts := &snap.InstallOptions{MustNotCrossDevices: true}
+-	if _, err := sq.Install(targetPath, mountDir, opts); err != nil {
++	if _, err := container.Install(targetPath, mountDir, opts); err != nil {
+ 		return "", fmt.Errorf("cannot install snap %q: %v", cpi.ContainerName(), err)
+ 	}
+ 
+@@ -1102,11 +1105,14 @@ func (p *preseedSnapHandler) HandleAndDigestAssertedContainer(cpi snap.Container
+ 		return "", "", 0, fmt.Errorf("cannot copy snap %q: %v", cpi.ContainerName(), err)
+ 	}
+ 
+-	sq := squashfs.New(targetPath)
++	container, err := snapfile.Open(targetPath)
++	if err != nil {
++		return "", "", 0, fmt.Errorf("cannot open snap %q: %v", cpi.ContainerName(), err)
++	}
+ 	opts := &snap.InstallOptions{MustNotCrossDevices: true}
+-	// since Install target path is the same as source path passed to squashfs.New,
++	// since Install target path is the same as source path passed to snapfile.Open,
+ 	// Install isn't going to copy the blob, but we call it to set up mount directory etc.
+-	if _, err := sq.Install(targetPath, mountDir, opts); err != nil {
++	if _, err := container.Install(targetPath, mountDir, opts); err != nil {
+ 		return "", "", 0, fmt.Errorf("cannot install snap %q: %v", cpi.ContainerName(), err)
+ 	}
+ 
+diff --git a/overlord/install/preseed_test.go b/overlord/install/preseed_test.go
+new file mode 100644
+index 0000000000..ff236d8cc7
+--- /dev/null
++++ b/overlord/install/preseed_test.go
+@@ -0,0 +1,102 @@
++// -*- Mode: Go; indent-tabs-mode: t -*-
++
++/*
++ * Copyright (C) 2026 Canonical Ltd
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 3 as
++ * published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ *
++ */
++
++package install_test
++
++import (
++	"os"
++	"os/exec"
++	"path/filepath"
++
++	. "gopkg.in/check.v1"
++
++	"github.com/snapcore/snapd/dirs"
++	"github.com/snapcore/snapd/osutil"
++	"github.com/snapcore/snapd/overlord/install"
++	"github.com/snapcore/snapd/snap"
++	"github.com/snapcore/snapd/snap/erofs"
++	"github.com/snapcore/snapd/testutil"
++)
++
++type preseedSnapHandlerSuite struct {
++	testutil.BaseTest
++}
++
++var _ = Suite(&preseedSnapHandlerSuite{})
++
++func (s *preseedSnapHandlerSuite) SetUpTest(c *C) {
++	s.BaseTest.SetUpTest(c)
++	dirs.SetRootDir(c.MkDir())
++	s.AddCleanup(func() { dirs.SetRootDir("") })
++
++	s.AddCleanup(osutil.MockMountInfo(``))
++}
++
++// makeErofsSnap builds an EROFS snap container and returns its path.
++func (s *preseedSnapHandlerSuite) makeErofsSnap(c *C) string {
++	if _, err := exec.LookPath("mkfs.erofs"); err != nil {
++		c.Skip("mkfs.erofs not available")
++	}
++	srcDir := filepath.Join(dirs.GlobalRootDir, "src")
++	err := os.MkdirAll(filepath.Join(srcDir, "meta"), 0755)
++	c.Assert(err, IsNil)
++	err = os.WriteFile(filepath.Join(srcDir, "meta", "snap.yaml"),
++		[]byte("name: snapd\nversion: 1\ntype: snapd"), 0644)
++	c.Assert(err, IsNil)
++
++	snapPath := filepath.Join(dirs.GlobalRootDir, "snapd_1.snap")
++	buildSn := erofs.New(snapPath)
++	defer buildSn.Close()
++	err = buildSn.Build(srcDir, &erofs.BuildOpts{SnapType: "snapd"})
++	c.Assert(err, IsNil)
++	return snapPath
++}
++
++func (s *preseedSnapHandlerSuite) TestHandleUnassertedContainerErofs(c *C) {
++	snapPath := s.makeErofsSnap(c)
++	writableDir := c.MkDir()
++	handler := install.NewPreseedSnapHandler(writableDir)
++	cpi := snap.MinimalSnapContainerPlaceInfo("snapd", snap.R(1))
++
++	target, err := handler.HandleUnassertedContainer(cpi, snapPath, nil)
++	c.Assert(err, IsNil)
++	c.Check(target, Equals, filepath.Join(writableDir, cpi.MountFile()))
++	c.Check(target, testutil.FilePresent)
++	c.Check(osutil.IsDirectory(filepath.Join(writableDir, cpi.MountDir())), Equals, true)
++}
++
++func (s *preseedSnapHandlerSuite) TestHandleAndDigestAssertedContainerErofs(c *C) {
++	snapPath := s.makeErofsSnap(c)
++	fi, err := os.Stat(snapPath)
++	c.Assert(err, IsNil)
++
++	writableDir := c.MkDir()
++	handler := install.NewPreseedSnapHandler(writableDir)
++	cpi := snap.MinimalSnapContainerPlaceInfo("snapd", snap.R(1))
++	// the preseeded chroot has the snap blob directory in place already
++	c.Assert(os.MkdirAll(filepath.Dir(filepath.Join(writableDir, cpi.MountFile())), 0755), IsNil)
++
++	target, sha3_384, size, err := handler.HandleAndDigestAssertedContainer(cpi, snapPath, nil)
++	c.Assert(err, IsNil)
++	c.Check(target, Equals, filepath.Join(writableDir, cpi.MountFile()))
++	c.Check(target, testutil.FilePresent)
++	c.Check(size, Equals, uint64(fi.Size()))
++	c.Check(sha3_384, Not(Equals), "")
++	c.Check(osutil.IsDirectory(filepath.Join(writableDir, cpi.MountDir())), Equals, true)
++}
+diff --git a/seed/seedwriter/writer.go b/seed/seedwriter/writer.go
+index b025d43cf2..386c3d4b91 100644
+--- a/seed/seedwriter/writer.go
++++ b/seed/seedwriter/writer.go
+@@ -32,7 +32,7 @@ import (
+ 	"github.com/snapcore/snapd/snap"
+ 	"github.com/snapcore/snapd/snap/channel"
+ 	"github.com/snapcore/snapd/snap/naming"
+-	"github.com/snapcore/snapd/snap/squashfs"
++	"github.com/snapcore/snapd/snap/snapfile"
+ 	"github.com/snapcore/snapd/strutil"
+ )
+ 
+@@ -1817,11 +1817,19 @@ func (w *Writer) VerifySnapBootstrapCompatibility() error {
+ 		return nil
+ 	}
+ 
+-	kernelVersion, _, err := snap.SnapdInfoFromSnapFile(squashfs.New(kernelSnap.Path), snap.TypeKernel)
++	kernelContainer, err := snapfile.Open(kernelSnap.Path)
++	if err != nil {
++		return fmt.Errorf("error while opening kernel snap: %w", err)
++	}
++	kernelVersion, _, err := snap.SnapdInfoFromSnapFile(kernelContainer, snap.TypeKernel)
+ 	if err != nil {
+ 		return fmt.Errorf("error while reading snapd-info from kernel snap: %w", err)
+ 	}
+-	snapdVersion, _, err := snap.SnapdInfoFromSnapFile(squashfs.New(snapdSnap.Path), snap.TypeSnapd)
++	snapdContainer, err := snapfile.Open(snapdSnap.Path)
++	if err != nil {
++		return fmt.Errorf("error while opening snapd snap: %w", err)
++	}
++	snapdVersion, _, err := snap.SnapdInfoFromSnapFile(snapdContainer, snap.TypeSnapd)
+ 	if err != nil {
+ 		return fmt.Errorf("error while reading snapd-info from snapd snap: %w", err)
+ 	}
+diff --git a/seed/seedwriter/writer_test.go b/seed/seedwriter/writer_test.go
+index d5fb95f050..d9149c33b9 100644
+--- a/seed/seedwriter/writer_test.go
++++ b/seed/seedwriter/writer_test.go
+@@ -24,6 +24,7 @@ import (
+ 	"errors"
+ 	"fmt"
+ 	"os"
++	"os/exec"
+ 	"path"
+ 	"path/filepath"
+ 	"sort"
+@@ -36,6 +37,7 @@ import (
+ 	"github.com/snapcore/snapd/asserts"
+ 	"github.com/snapcore/snapd/asserts/assertstest"
+ 	"github.com/snapcore/snapd/asserts/snapasserts"
++	"github.com/snapcore/snapd/dirs"
+ 	"github.com/snapcore/snapd/osutil"
+ 	"github.com/snapcore/snapd/seed/internal"
+ 	"github.com/snapcore/snapd/seed/seedtest"
+@@ -5228,6 +5230,35 @@ func (s *writerSuite) TestSeedSnapsWriteMetaCore20BadLocalComps(c *C) {
+ }
+ 
+ func (s *writerSuite) TestVerifySnapBootstrapCompatibility(c *C) {
++	s.testVerifySnapBootstrapCompatibility(c, "squashfs")
++}
++
++func (s *writerSuite) TestVerifySnapBootstrapCompatibilityErofs(c *C) {
++	if _, err := exec.LookPath("mkfs.erofs"); err != nil {
++		c.Skip("mkfs.erofs not available")
++	}
++	s.testVerifySnapBootstrapCompatibility(c, "erofs")
++}
++
++// replaceWithErofsSnap rebuilds the snap at path as an EROFS container with
++// the given content, keeping the file name so that it is still the one
++// referenced by the seed.
++func (s *writerSuite) replaceWithErofsSnap(c *C, path, snapType string, files [][]string) {
++	srcDir := c.MkDir()
++	snaptest.PopulateDir(srcDir, append([][]string{
++		{"/meta/snap.yaml", "name: " + snapType + "\nversion: 1"},
++	}, files...))
++
++	tmpPath := filepath.Join(c.MkDir(), filepath.Base(path))
++	// call mkfs.erofs directly: this test runs with the real global root,
++	// where the snapd snap command lookup would find the installed snapd
++	// snap instead of the host mkfs.erofs
++	out, err := exec.Command("mkfs.erofs", tmpPath, srcDir).CombinedOutput()
++	c.Assert(err, IsNil, Commentf("%s", out))
++	c.Assert(os.Rename(tmpPath, path), IsNil)
++}
++
++func (s *writerSuite) testVerifySnapBootstrapCompatibility(c *C, containerFormat string) {
+ 	model := s.Brands.Model("my-brand", "my-model", map[string]any{
+ 		"display-name": "my model",
+ 		"architecture": "amd64",
+@@ -5290,6 +5321,25 @@ func (s *writerSuite) TestVerifySnapBootstrapCompatibility(c *C) {
+ 
+ 	for _, sn := range snaps {
+ 		s.fillDownloadedSnap(c, w, sn)
++		if containerFormat != "erofs" {
++			continue
++		}
++		// replace the snaps that are read by the check with EROFS
++		// containers to exercise the container format detection
++		switch sn.SnapName().String() {
++		case "snapd":
++			s.replaceWithErofsSnap(c, sn.Path, "snapd", snapdFiles)
++		case "pc-kernel":
++			s.replaceWithErofsSnap(c, sn.Path, "kernel", kernelFiles)
++		}
++	}
++
++	if containerFormat == "erofs" {
++		// erofs-utils are looked up by snapdtool in the installed snapd
++		// snap, which does not ship them: use an empty root so that the
++		// host tools from PATH are used
++		dirs.SetRootDir(c.MkDir())
++		defer dirs.SetRootDir("")
+ 	}
+ 
+ 	err = w.VerifySnapBootstrapCompatibility()

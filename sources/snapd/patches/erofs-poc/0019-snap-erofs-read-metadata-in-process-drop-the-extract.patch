@@ -1,0 +1,1341 @@
+From 458ab221c536964a169b13da20f01feff63db15b Mon Sep 17 00:00:00 2001
+From: Chris Bainbridge <chris.bainbridge@canonical.com>
+Date: Sun, 29 Nov 2026 17:15:55 +0000
+Subject: [PATCH 19/27] snap/erofs: read metadata in process, drop the
+ extraction cache
+
+Reimplement Walk, Lstat, ListDir and ReadLink on top of the new
+internal/erofsmeta reader: they no longer extract the image to a
+temporary directory, so they need no disk space, are much faster and
+cannot be affected by filesystem limitations of the destination.
+
+The extraction cache, its finalizer and the Close-related state are
+gone; Close remains as an exported no-op for parity with the squashfs
+implementation. RandomAccessFile keeps using dump.erofs --cat and
+keeps the content in memory instead of unpacking it to disk. ReadFile
+still uses dump.erofs --cat for regular files, and reproduces the
+observable behaviour of the squashfs backend for symlinks (relative
+targets are not present next to the extracted link and fail, absolute
+targets are resolved on the host); the cross-format test is renamed
+and reworded so it documents that as parity with squashfs and as a
+security note rather than as desired behaviour.
+
+Unpack extracts a whole-image request directly into the destination
+with fsck.erofs, with no intermediate copy. Globs are matched against
+the reader's walk using the same semantics as unsquashfs: the pattern
+is split on "/" and each component is matched like
+fnmatch(FNM_PATHNAME|FNM_PERIOD), so "*" does not cross "/" and does
+not match a leading "."; a matching directory brings its content. A
+glob that matches nothing returns nil like unsquashfs. Extended
+fnmatch patterns (extglob) are rejected with an error instead of
+being matched differently.
+
+ListDir now lists the image root for ".", and reports a missing
+directory as a not-exist error (the squashfs backend returns an empty
+list because unsquashfs exits successfully in that case; both
+behaviours are covered by tests).
+
+Build now derives a deterministic version 8 UUID from the source tree
+and build inputs instead of using one fixed UUID for every image,
+keeping builds reproducible.
+---
+ snap/erofs/erofs.go      | 826 +++++++++++++++++++++++----------------
+ snap/erofs/erofs_test.go | 188 ++++++++-
+ 2 files changed, 671 insertions(+), 343 deletions(-)
+
+diff --git a/snap/erofs/erofs.go b/snap/erofs/erofs.go
+index d84a9bba1b..c66ea0c795 100644
+--- a/snap/erofs/erofs.go
++++ b/snap/erofs/erofs.go
+@@ -20,13 +20,18 @@
+ // Package erofs implements the snap.Container interface for EROFS snap
+ // images.
+ //
+-// This is a wrapper around erofs-utils: dump.erofs is used to read individual
+-// files and dump directories, while fsck.erofs is used to extract inodes and
+-// complete images into a temporary directory.
++// Metadata (directory listings, inode information, symlink targets) is read
++// directly from the image by the internal/erofsmeta package, without
++// extracting anything. The metadata of an EROFS image is not compressed, so
++// no helper process is needed for it. Compressed file data is read through
++// dump.erofs --cat, and whole trees are extracted with fsck.erofs.
+ package erofs
+ 
+ import (
+ 	"bytes"
++	"crypto/sha256"
++	"encoding/binary"
++	"errors"
+ 	"fmt"
+ 	"io"
+ 	"os"
+@@ -34,17 +39,16 @@ import (
+ 	"path"
+ 	"path/filepath"
+ 	"regexp"
+-	"runtime"
++	"sort"
+ 	"strconv"
+ 	"strings"
+-	"sync"
+ 	"syscall"
+ 	"time"
+ 
+ 	"github.com/snapcore/snapd/dirs"
+ 	"github.com/snapcore/snapd/osutil"
+ 	"github.com/snapcore/snapd/snap"
+-	"github.com/snapcore/snapd/snap/internal"
++	"github.com/snapcore/snapd/snap/erofs/internal/erofsmeta"
+ 	"github.com/snapcore/snapd/snap/squashfs"
+ 	"github.com/snapcore/snapd/snapdtool"
+ )
+@@ -53,25 +57,13 @@ const (
+ 	// MagicOffset is the offset of the EROFS superblock magic in an EROFS
+ 	// image. The first 1024 bytes are an unused boot area, so the
+ 	// superblock starts at the same offset a boot sector would end.
+-	// https://www.kernel.org/doc/html/latest/filesystems/erofs.html
+-	MagicOffset = 1024
++	MagicOffset = erofsmeta.MagicOffset
+ 
+ 	// MinimumSnapSize is the smallest size a snap can be. The kernel
+ 	// attempts to read a partition table from the snap when a loopback
+ 	// device is created from it, which prints error logs for smaller
+ 	// files. It is independent of the container format.
+ 	MinimumSnapSize int64 = squashfs.MinimumSnapSize
+-
+-	// imageUUID is the UUID given to built images. It is fixed so that
+-	// builds of the same source tree are reproducible; EROFS does not use
+-	// the UUID to identify or mount an image.
+-	imageUUID = "b6c1b2b0-0f7e-4b8a-9d1e-6f5d8a3c7e21"
+-)
+-
+-// Inode types as printed by "dump.erofs --path=".
+-const (
+-	typeRegular = "regular file"
+-	typeSymlink = "symlink file"
+ )
+ 
+ // magic is the EROFS superblock magic, i.e. the little-endian encoding of
+@@ -102,21 +94,11 @@ func FileHasErofsHeader(path string) bool {
+ // Snap is the EROFS based snap.
+ type Snap struct {
+ 	path string
+-
+-	// extractOnce guards the cached extraction of the whole image, which
+-	// is used by Walk and Unpack.
+-	extractOnce sync.Once
+-	extractDir  string
+-	extractErr  error
+ }
+ 
+ // New returns a new EROFS snap.
+ func New(snapPath string) *Snap {
+-	s := &Snap{path: snapPath}
+-	// The cached extraction is a real on-disk copy of the image contents,
+-	// so make sure it goes away if the Snap is dropped without Close.
+-	runtime.SetFinalizer(s, (*Snap).Close)
+-	return s
++	return &Snap{path: snapPath}
+ }
+ 
+ // Path returns the path of the backing file.
+@@ -124,14 +106,11 @@ func (s *Snap) Path() string {
+ 	return s.path
+ }
+ 
+-// Close releases resources held by the snap, that is the cached extraction
+-// used by Walk and Unpack. The snap must not be used after Close.
+-func (s *Snap) Close() {
+-	if s.extractDir != "" {
+-		os.RemoveAll(s.extractDir)
+-		s.extractDir = ""
+-	}
+-}
++// Close releases resources held by the snap. It exists for parity with the
++// squashfs implementation; this implementation holds no resources between
++// calls (in particular nothing is extracted or cached), so Close is a no-op
++// and may be called at any time.
++func (s *Snap) Close() {}
+ 
+ // Size returns the size of an EROFS snap.
+ func (s *Snap) Size() (int64, error) {
+@@ -143,6 +122,15 @@ func (s *Snap) Size() (int64, error) {
+ 	return st.Size(), nil
+ }
+ 
++// openMeta opens the image for metadata reads.
++func (s *Snap) openMeta() (*erofsmeta.File, error) {
++	im, err := erofsmeta.Open(s.path)
++	if err != nil {
++		return nil, fmt.Errorf("cannot read EROFS image %q: %v", s.path, err)
++	}
++	return im, nil
++}
++
+ // systemSnapHasTool reports whether the named tool is shipped by the system
+ // snap (snapd, or core) that CommandFromSystemSnap would use. That helper does
+ // not check for the tool itself, so without this check a missing tool turns
+@@ -227,54 +215,13 @@ func toolError(tool string, stdout, stderr []byte, err error) error {
+ 	return fmt.Errorf("cannot run %s: %v", tool, osutil.OutputErrCombine(stdout, stderr, err))
+ }
+ 
+-// notExistError is returned when a path is not present in the image. It
+-// satisfies errors.Is(err, os.ErrNotExist) and os.IsNotExist.
+-func notExistError(op, p string) error {
+-	return &os.PathError{Op: op, Path: p, Err: os.ErrNotExist}
+-}
+-
+-// inodeInfoRegexp matches the size and type line printed by
+-// "dump.erofs --path=".
+-var inodeInfoRegexp = regexp.MustCompile(`^Size: ([0-9]+)\s+On-disk size: [0-9]+\s+(.+?)\s*$`)
+-
+-// inodeInfo returns the size and type ("regular file", "directory",
+-// "symlink file", ...) of the inode at p.
+-func (s *Snap) inodeInfo(p string) (size int64, typ string, err error) {
+-	stdout, stderr, cmdErr := runCmd(erofsCmd("dump.erofs", "--path="+cleanPath(p), s.path))
+-	if errs := erofsErrors(stderr); len(errs) > 0 {
+-		if lookupFailed(errs) {
+-			return 0, "", notExistError("stat", p)
+-		}
+-		return 0, "", fmt.Errorf("cannot run dump.erofs: %s", strings.Join(errs, ", "))
+-	}
+-	if cmdErr != nil {
+-		return 0, "", toolError("dump.erofs", stdout, stderr, cmdErr)
+-	}
+-
+-	// The size and type are on a line of the form:
+-	//   "Size: 48  On-disk size: 48  directory"
+-	for _, line := range strings.Split(string(stdout), "\n") {
+-		m := inodeInfoRegexp.FindStringSubmatch(line)
+-		if m == nil {
+-			continue
+-		}
+-		size, err := strconv.ParseInt(m[1], 10, 64)
+-		if err != nil {
+-			break
+-		}
+-		return size, m[2], nil
+-	}
+-
+-	return 0, "", fmt.Errorf("cannot parse dump.erofs output for %q", p)
+-}
+-
+-// catFile returns the contents of the file (or the target of the symlink) at
+-// p without extracting it to disk first.
++// catFile returns the contents of a regular file without extracting it to
++// disk first.
+ func (s *Snap) catFile(p string) ([]byte, error) {
+ 	stdout, stderr, err := runCmd(erofsCmd("dump.erofs", "--cat", "--path="+cleanPath(p), s.path))
+ 	if errs := erofsErrors(stderr); len(errs) > 0 {
+ 		if lookupFailed(errs) {
+-			return nil, notExistError("open", p)
++			return nil, &os.PathError{Op: "open", Path: p, Err: os.ErrNotExist}
+ 		}
+ 		return nil, fmt.Errorf("cannot run dump.erofs: %s", strings.Join(errs, ", "))
+ 	}
+@@ -284,154 +231,171 @@ func (s *Snap) catFile(p string) ([]byte, error) {
+ 	return stdout, nil
+ }
+ 
+-// ReadFile returns the content of a single file inside an EROFS snap.
+-//
+-// Regular files are read directly from the image. Other inodes are extracted
+-// and read from the extracted path, which reproduces the observable behaviour
+-// of the squashfs implementation (unsquashfs extraction followed by
+-// os.ReadFile): a symlink is followed on the host, so a relative link to a
+-// path that was not extracted fails with ENOENT, while an absolute link is
+-// resolved outside the snap.
+-func (s *Snap) ReadFile(filePath string) ([]byte, error) {
+-	_, typ, err := s.inodeInfo(filePath)
+-	if err != nil {
+-		return nil, err
+-	}
+-	if typ == typeRegular {
+-		return s.catFile(filePath)
++// fileInfo is an os.FileInfo with the name of the path inside the snap.
++type fileInfo struct {
++	inode *erofsmeta.Inode
++	name  string
++}
++
++func (fi fileInfo) Name() string       { return fi.name }
++func (fi fileInfo) Size() int64        { return fi.inode.Size }
++func (fi fileInfo) Mode() os.FileMode  { return fi.inode.FileMode() }
++func (fi fileInfo) ModTime() time.Time { return fi.inode.ModTime }
++func (fi fileInfo) IsDir() bool        { return fi.inode.IsDir() }
++func (fi fileInfo) Sys() interface{}   { return nil }
++
++// relativeName returns the base name of p as expected from Lstat and Walk,
++// where the root of the image is ".".
++func relativeName(p string) string {
++	p = strings.Trim(filepath.ToSlash(p), "/")
++	if p == "" || p == "." {
++		return "."
+ 	}
++	return path.Base(p)
++}
+ 
+-	tmpDir, err := os.MkdirTemp("", "erofs-read")
++// Lstat is like os.Lstat.
++func (s *Snap) Lstat(filePath string) (os.FileInfo, error) {
++	im, err := s.openMeta()
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	defer os.RemoveAll(tmpDir)
++	defer im.Close()
+ 
+-	target := filepath.Join(tmpDir, "file")
+-	if err := s.extractOne(filePath, target); err != nil {
++	in, err := im.Lookup(filePath)
++	if err != nil {
++		if errors.Is(err, erofsmeta.ErrNotExist) {
++			return nil, &os.PathError{Op: "stat", Path: filePath, Err: os.ErrNotExist}
++		}
+ 		return nil, err
+ 	}
+-	return os.ReadFile(target)
++	return fileInfo{inode: in, name: relativeName(filePath)}, nil
+ }
+ 
+ // ReadLink returns the destination of the named symbolic link.
+ func (s *Snap) ReadLink(filePath string) (string, error) {
+-	_, typ, err := s.inodeInfo(filePath)
++	im, err := s.openMeta()
+ 	if err != nil {
+ 		return "", err
+ 	}
+-	if typ != typeSymlink {
++	defer im.Close()
++
++	in, err := im.Lookup(filePath)
++	if err != nil {
++		if errors.Is(err, erofsmeta.ErrNotExist) {
++			return "", &os.PathError{Op: "stat", Path: filePath, Err: os.ErrNotExist}
++		}
++		return "", err
++	}
++	if !in.IsSymlink() {
+ 		return "", &os.PathError{Op: "readlink", Path: filePath, Err: syscall.EINVAL}
+ 	}
+-
+-	target, err := s.catFile(filePath)
++	target, err := im.Readlink(in)
+ 	if err != nil {
+ 		return "", err
+ 	}
+-	return string(target), nil
++	return target, nil
+ }
+ 
+-// extractOne extracts the single inode at p to target using fsck.erofs.
+-// Symlinks are extracted as symlinks (not followed), modes, ownership (when
+-// running as root) and mtimes are preserved by erofs-utils.
+-func (s *Snap) extractOne(p, target string) error {
+-	stdout, stderr, err := runCmd(erofsCmd("fsck.erofs", "--extract="+target, "--path="+cleanPath(p), s.path))
+-	if errs := erofsErrors(stderr); len(errs) > 0 {
+-		if lookupFailed(errs) {
+-			return notExistError("open", p)
+-		}
+-		return fmt.Errorf("cannot run fsck.erofs: %s", strings.Join(errs, ", "))
++// ReadFile returns the content of a single file inside an EROFS snap.
++//
++// Regular files are read with dump.erofs --cat, which decompresses them on
++// the fly. For symlinks this reproduces what the squashfs implementation
++// does: unsquashfs extracts only the requested path, so a relative target is
++// not present next to it and reading it fails with a not-exist error, while
++// an absolute target is resolved on the host. That is arguably a bug (an
++// image can make snapd read files outside the snap) but it is the existing
++// behaviour for squashfs snaps; TestCrossFormatReadFileSymlinksParity
++// documents it as parity, not as desired behaviour.
++//
++// Directories and special files cannot be read as files.
++func (s *Snap) ReadFile(filePath string) ([]byte, error) {
++	im, err := s.openMeta()
++	if err != nil {
++		return nil, err
+ 	}
++	in, err := im.Lookup(filePath)
+ 	if err != nil {
+-		return toolError("fsck.erofs", stdout, stderr, err)
++		im.Close()
++		if errors.Is(err, erofsmeta.ErrNotExist) {
++			return nil, &os.PathError{Op: "open", Path: filePath, Err: os.ErrNotExist}
++		}
++		return nil, err
+ 	}
+-	return nil
+-}
+-
+-// fileInfo is an os.FileInfo with the name of the path inside the snap.
+-type fileInfo struct {
+-	os.FileInfo
+-	name string
+-}
+-
+-func (fi fileInfo) Name() string {
+-	return fi.name
+-}
+-
+-// relativeName returns the base name of p as expected from Lstat and Walk,
+-// where the root of the image is ".".
+-func relativeName(p string) string {
+-	p = strings.Trim(filepath.ToSlash(p), "/")
+-	if p == "" || p == "." {
+-		return "."
++	switch {
++	case in.IsRegular():
++		im.Close()
++		return s.catFile(filePath)
++	case in.IsSymlink():
++		target, err := im.Readlink(in)
++		im.Close()
++		if err != nil {
++			return nil, err
++		}
++		if filepath.IsAbs(filepath.Clean(target)) {
++			return os.ReadFile(target)
++		}
++		// Like squashfs: the relative target was not extracted, so
++		// it does not exist.
++		return nil, &os.PathError{
++			Op:   "open",
++			Path: filepath.Join(filepath.Dir(filePath), target),
++			Err:  syscall.ENOENT,
++		}
++	case in.IsDir():
++		im.Close()
++		return nil, &os.PathError{Op: "read", Path: filePath, Err: syscall.EISDIR}
++	default:
++		im.Close()
++		return nil, &os.PathError{Op: "read", Path: filePath, Err: syscall.EINVAL}
+ 	}
+-	return path.Base(p)
+ }
+ 
+-// Lstat is like os.Lstat.
+-func (s *Snap) Lstat(filePath string) (os.FileInfo, error) {
+-	tmpDir, err := os.MkdirTemp("", "erofs-lstat")
++// RandomAccessFile returns an implementation to read at any given location for
++// a single file inside the EROFS snap plus information about the file size.
++//
++// The content is read with dump.erofs --cat, which needs to decompress the
++// whole file, so it is kept in memory. No temporary file is created.
++func (s *Snap) RandomAccessFile(filePath string) (interface {
++	io.ReaderAt
++	io.Closer
++	Size() int64
++}, error) {
++	im, err := s.openMeta()
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	defer os.RemoveAll(tmpDir)
+-
+-	target := filepath.Join(tmpDir, "inode")
+-	if err := s.extractOne(filePath, target); err != nil {
++	in, err := im.Lookup(filePath)
++	im.Close()
++	if err != nil {
++		if errors.Is(err, erofsmeta.ErrNotExist) {
++			return nil, &os.PathError{Op: "open", Path: filePath, Err: os.ErrNotExist}
++		}
+ 		return nil, err
+ 	}
+-
+-	fi, err := os.Lstat(target)
++	if !in.IsRegular() {
++		return nil, &os.PathError{Op: "open", Path: filePath, Err: syscall.EINVAL}
++	}
++	content, err := s.catFile(filePath)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	return fileInfo{FileInfo: fi, name: relativeName(filePath)}, nil
++	return &bytesFile{Reader: bytes.NewReader(content), size: int64(len(content))}, nil
+ }
+ 
+-// extracted returns a directory holding the complete image, extracting it on
+-// first use and caching it for the lifetime of the Snap (see Close).
+-func (s *Snap) extracted() (string, error) {
+-	s.extractOnce.Do(func() {
+-		dir, err := os.MkdirTemp("", "erofs-walk")
+-		if err != nil {
+-			s.extractErr = err
+-			return
+-		}
+-		if err := s.extractAll(dir); err != nil {
+-			os.RemoveAll(dir)
+-			s.extractErr = err
+-			return
+-		}
+-		s.extractDir = dir
+-	})
+-	return s.extractDir, s.extractErr
++// bytesFile is an in-memory read-only file.
++type bytesFile struct {
++	*bytes.Reader
++	size int64
+ }
+ 
+-// extractAll extracts the complete image into dstDir.
+-//
+-// The --path=/ argument is required, rather than relying on the default root
+-// inode: without it fsck.erofs from erofs-utils 1.9.1 also tries to extract
+-// the internal "packed" inode (which holds tail packed fragments) to dstDir
+-// and fails because dstDir is a directory. With --path=/ the packed inode is
+-// no longer special-cased as the extraction source.
+-func (s *Snap) extractAll(dstDir string) error {
+-	// --overwrite mirrors unsquashfs -force, used by the squashfs
+-	// implementation, for callers that unpack over existing files.
+-	stdout, stderr, err := runCmd(erofsCmd("fsck.erofs", "--overwrite", "--extract="+dstDir, "--path=/", s.path))
+-	if errs := erofsErrors(stderr); len(errs) > 0 {
+-		return fmt.Errorf("cannot extract %q to %q: %s", s.path, dstDir, strings.Join(errs, ", "))
+-	}
+-	if err != nil {
+-		return fmt.Errorf("cannot extract %q to %q: %v", s.path, dstDir, osutil.OutputErrCombine(stdout, stderr, err))
+-	}
++func (f *bytesFile) Size() int64 { return f.size }
++func (f *bytesFile) Close() error {
+ 	return nil
+ }
+ 
+-// Walk is like filepath.Walk, without the ordering guarantee.
+-//
+-// The complete image is extracted to a temporary directory on first use and
+-// the extraction is cached for the lifetime of the Snap (see Close), so
+-// repeated walks do not pay the extraction cost again.
++// Walk is like filepath.Walk, without the ordering guarantee. The metadata is
++// read directly from the image; nothing is extracted.
+ func (s *Snap) Walk(relative string, walkFn filepath.WalkFunc) error {
+ 	relative = filepath.Clean(relative)
+ 	if relative == "" || relative == "/" {
+@@ -441,191 +405,150 @@ func (s *Snap) Walk(relative string, walkFn filepath.WalkFunc) error {
+ 		relative = relative[1:]
+ 	}
+ 
+-	rootDir, err := s.extracted()
++	im, err := s.openMeta()
+ 	if err != nil {
+ 		return walkFn(relative, nil, err)
+ 	}
++	defer im.Close()
+ 
+-	return filepath.Walk(filepath.Join(rootDir, relative), func(p string, fi os.FileInfo, err error) error {
+-		if err != nil {
+-			return walkFn(relative, nil, err)
+-		}
+-		rel, err := filepath.Rel(rootDir, p)
++	return im.Walk(relative, func(p string, in *erofsmeta.Inode, err error) error {
+ 		if err != nil {
++			if errors.Is(err, erofsmeta.ErrNotExist) {
++				err = &os.PathError{Op: "stat", Path: p, Err: os.ErrNotExist}
++			}
+ 			return walkFn(relative, nil, err)
+ 		}
+-		rel = filepath.Join(".", rel)
+-		return walkFn(rel, fileInfo{FileInfo: fi, name: path.Base(rel)}, nil)
++		return walkFn(filepath.FromSlash(p), fileInfo{inode: in, name: path.Base(p)}, nil)
+ 	})
+ }
+ 
+-// dirEntryRegexp matches the directory entry lines printed by
+-// "dump.erofs --ls": the inode number, the raw EROFS file type and the name,
+-// which may contain spaces.
+-var dirEntryRegexp = regexp.MustCompile(`^\s*[0-9]+\s+[0-9]+\s+(.+)$`)
+-
+ // ListDir returns the content of a single directory inside an EROFS snap.
+ func (s *Snap) ListDir(dirPath string) ([]string, error) {
+-	stdout, stderr, cmdErr := runCmd(erofsCmd("dump.erofs", "--ls", "--path="+cleanPath(dirPath), s.path))
+-	if errs := erofsErrors(stderr); len(errs) > 0 {
+-		if lookupFailed(errs) {
+-			return nil, notExistError("open", dirPath)
+-		}
+-		return nil, fmt.Errorf("cannot run dump.erofs: %s", strings.Join(errs, ", "))
+-	}
+-	if cmdErr != nil {
+-		return nil, toolError("dump.erofs", stdout, stderr, cmdErr)
+-	}
+-
+-	var directoryContents []string
+-	seenHeader := false
+-	for _, line := range strings.Split(string(stdout), "\n") {
+-		if !seenHeader {
+-			if strings.HasSuffix(strings.TrimSpace(line), "FILENAME") {
+-				seenHeader = true
+-			}
+-			continue
+-		}
+-		m := dirEntryRegexp.FindStringSubmatch(line)
+-		if m == nil {
+-			continue
+-		}
+-		name := m[1]
+-		if name == "." || name == ".." {
+-			continue
+-		}
+-		directoryContents = append(directoryContents, name)
+-	}
+-
+-	return directoryContents, nil
+-}
+-
+-// RandomAccessFile returns an implementation to read at any given location for
+-// a single file inside the EROFS snap plus information about the file size.
+-func (s *Snap) RandomAccessFile(filePath string) (interface {
+-	io.ReaderAt
+-	io.Closer
+-	Size() int64
+-}, error) {
+-	tmpDir, err := os.MkdirTemp("", "erofs-read-file")
++	im, err := s.openMeta()
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	defer im.Close()
+ 
+-	target := filepath.Join(tmpDir, "file")
+-	if err := s.extractOne(filePath, target); err != nil {
+-		os.RemoveAll(tmpDir)
+-		return nil, err
+-	}
+-
+-	f, err := os.Open(target)
++	in, err := im.Lookup(dirPath)
+ 	if err != nil {
+-		os.RemoveAll(tmpDir)
++		if errors.Is(err, erofsmeta.ErrNotExist) {
++			return nil, &os.PathError{Op: "open", Path: dirPath, Err: os.ErrNotExist}
++		}
+ 		return nil, err
+ 	}
+-
+-	sf, err := internal.NewSizedFile(f)
++	if !in.IsDir() {
++		return nil, &os.PathError{Op: "readdir", Path: dirPath, Err: syscall.ENOTDIR}
++	}
++	entries, err := im.ReadDir(in)
+ 	if err != nil {
+-		f.Close()
+-		os.RemoveAll(tmpDir)
+ 		return nil, err
+ 	}
+-	return &removingFile{SizedFile: sf, tmpDir: tmpDir}, nil
+-}
+-
+-// removingFile is an open extracted file that removes its temporary directory
+-// when closed.
+-type removingFile struct {
+-	*internal.SizedFile
+-	tmpDir string
+-}
+-
+-func (f *removingFile) Close() error {
+-	err := f.SizedFile.Close()
+-	if rmErr := os.RemoveAll(f.tmpDir); err == nil {
+-		err = rmErr
++	names := make([]string, 0, len(entries))
++	for _, e := range entries {
++		names = append(names, e.Name)
+ 	}
+-	return err
++	return names, nil
+ }
+ 
+-// Install installs an EROFS snap file through an appropriate method.
+-func (s *Snap) Install(targetPath, mountDir string, opts *snap.InstallOptions) (bool, error) {
+-	return squashfs.InstallContainer(s, s.path, targetPath, mountDir, opts)
++// extractAll extracts the complete image into dstDir using fsck.erofs.
++//
++// The --path=/ argument is required, rather than relying on the default root
++// inode: without it fsck.erofs from erofs-utils 1.9.1 also tries to extract
++// the internal "packed" inode (which holds tail packed fragments) to dstDir
++// and fails because dstDir is a directory. With --path=/ the packed inode is
++// no longer special-cased as the extraction source.
++func (s *Snap) extractAll(dstDir string) error {
++	// --overwrite mirrors unsquashfs -force, used by the squashfs
++	// implementation, for callers that unpack over existing files.
++	stdout, stderr, err := runCmd(erofsCmd("fsck.erofs", "--overwrite", "--extract="+dstDir, "--path=/", s.path))
++	if errs := erofsErrors(stderr); len(errs) > 0 {
++		return fmt.Errorf("cannot extract %q to %q: %s", s.path, dstDir, strings.Join(errs, ", "))
++	}
++	if err != nil {
++		return fmt.Errorf("cannot extract %q to %q: %v", s.path, dstDir, osutil.OutputErrCombine(stdout, stderr, err))
++	}
++	return nil
+ }
+ 
+-// matchWildcard reports whether name matches pattern, where "*" matches any
+-// sequence of characters (including "/") and "?" matches any single
+-// character, like the unsquashfs wildcard handling that Unpack mirrors.
+-func matchWildcard(pattern, name string) bool {
+-	var pi, ni int
+-	star, starMatch := -1, 0
+-	for ni < len(name) {
+-		switch {
+-		case pi < len(pattern) && (pattern[pi] == '?' || pattern[pi] == name[ni]):
+-			pi++
+-			ni++
+-		case pi < len(pattern) && pattern[pi] == '*':
+-			star, starMatch = pi, ni
+-			pi++
+-		case star >= 0:
+-			pi = star + 1
+-			starMatch++
+-			ni = starMatch
+-		default:
+-			return false
++// extractOne extracts the single inode at p to target using fsck.erofs.
++// Symlinks are extracted as symlinks (not followed), modes, ownership (when
++// running as root) and mtimes are preserved by erofs-utils.
++func (s *Snap) extractOne(p, target string) error {
++	stdout, stderr, err := runCmd(erofsCmd("fsck.erofs", "--overwrite", "--extract="+target, "--path="+cleanPath(p), s.path))
++	if errs := erofsErrors(stderr); len(errs) > 0 {
++		if lookupFailed(errs) {
++			return &os.PathError{Op: "open", Path: p, Err: os.ErrNotExist}
+ 		}
++		return fmt.Errorf("cannot run fsck.erofs: %s", strings.Join(errs, ", "))
+ 	}
+-	for pi < len(pattern) && pattern[pi] == '*' {
+-		pi++
++	if err != nil {
++		return toolError("fsck.erofs", stdout, stderr, err)
+ 	}
+-	return pi == len(pattern)
++	return nil
+ }
+ 
+ // Unpack unpacks the src parts to the dst directory.
+ //
+-// src is a wildcard pattern like "*", "dtbs/*" or "kernel.img", in the same
+-// way the squashfs implementation passes it to unsquashfs. Extended
+-// attributes are not preserved, as erofs-utils does not extract them by
+-// default.
++// src is a wildcard pattern like "*", "meta/*" or "kernel.img". The pattern is
++// matched like unsquashfs matches its extract arguments: split on "/", each
++// component matched with the equivalent of
++// fnmatch(..., FNM_PATHNAME|FNM_PERIOD) (so "*" does not match across "/"
++// and does not match a leading "."), and a matching directory brings all of
++// its content. A pattern that matches nothing is not an error, like
++// unsquashfs.
++//
++// A whole-image request ("*", "", ".", "/") is extracted directly into
++// dstDir with fsck.erofs, without an intermediate copy. Extended attributes
++// are not preserved, as erofs-utils does not extract them by default.
+ func (s *Snap) Unpack(src, dstDir string) error {
+ 	if err := os.MkdirAll(dstDir, 0755); err != nil {
+ 		return err
+ 	}
+ 
+ 	if src == "" || src == "*" || src == "." || src == "/" {
+-		// The whole image is extracted in one go so that hard links
+-		// are preserved.
++		// Extract the image directly into the destination so that hard
++		// links are preserved and no temporary copy is needed.
++		return s.extractAll(dstDir)
++	}
++
++	components := splitPattern(src)
++	if len(components) == 0 {
+ 		return s.extractAll(dstDir)
+ 	}
+ 
+-	// Collect the matching paths from the extracted image, then extract
+-	// each of them (and skip the ones covered by a matching directory).
++	// Collect the matching paths, then extract the top-most ones: a
++	// matched directory brings its content with it.
+ 	type match struct {
+ 		rel string
+ 		dir bool
+ 	}
+ 	var matches []match
+-	err := s.Walk(".", func(p string, fi os.FileInfo, err error) error {
++	im, err := s.openMeta()
++	if err != nil {
++		return err
++	}
++	defer im.Close()
++	err = im.Walk(".", func(p string, in *erofsmeta.Inode, err error) error {
+ 		if err != nil {
+ 			return err
+ 		}
+ 		if p == "." {
+ 			return nil
+ 		}
+-		if matchWildcard(src, filepath.ToSlash(p)) {
+-			matches = append(matches, match{rel: p, dir: fi.IsDir()})
++		ok, err := matchPath(components, p)
++		if err != nil {
++			return err
++		}
++		if ok {
++			matches = append(matches, match{rel: p, dir: in.IsDir()})
+ 		}
+ 		return nil
+ 	})
+ 	if err != nil {
+ 		return fmt.Errorf("cannot extract %q to %q: %v", src, dstDir, err)
+ 	}
+-	if len(matches) == 0 {
+-		return fmt.Errorf("cannot extract %q to %q: no matching files or directories", src, dstDir)
+-	}
+ 
+-	// A matched directory brings its content, no need to extract the
+-	// matches below it again.
+ 	var extracted []string
+ 	for _, m := range matches {
+ 		covered := false
+@@ -642,18 +565,210 @@ func (s *Snap) Unpack(src, dstDir string) error {
+ 			extracted = append(extracted, m.rel)
+ 		}
+ 
+-		target := filepath.Join(dstDir, m.rel)
++		target := filepath.Join(dstDir, filepath.FromSlash(m.rel))
+ 		if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
+ 			return err
+ 		}
+ 		if err := s.extractOne(m.rel, target); err != nil {
+-			return fmt.Errorf("cannot extract %q to %q: %v", m.rel, dstDir, err)
++			return fmt.Errorf("cannot extract %q to %q: %v", src, dstDir, err)
+ 		}
+ 	}
+ 
+ 	return nil
+ }
+ 
++// splitPattern splits a wildcard pattern into path components, ignoring empty
++// and "." components like unsquashfs does.
++func splitPattern(pattern string) []string {
++	var comps []string
++	for _, comp := range strings.Split(filepath.ToSlash(pattern), "/") {
++		if comp == "" || comp == "." {
++			continue
++		}
++		comps = append(comps, comp)
++	}
++	return comps
++}
++
++// matchPath reports whether p matches the pattern components. An entry
++// matches when its first len(components) path components match, mirroring
++// unsquashfs, where a match on the last pattern component extracts
++// everything below the matched path.
++func matchPath(components []string, p string) (bool, error) {
++	pcs := strings.Split(p, "/")
++	if len(pcs) < len(components) {
++		return false, nil
++	}
++	for i, comp := range components {
++		ok, err := matchComponent(comp, pcs[i])
++		if err != nil {
++			return false, err
++		}
++		if !ok {
++			return false, nil
++		}
++	}
++	return true, nil
++}
++
++// matchComponent matches a single path component against a pattern with the
++// semantics of fnmatch(pattern, name, FNM_PATHNAME|FNM_PERIOD), as used by
++// unsquashfs for its extraction patterns: "*" and "?" do not cross "/" (the
++// pattern is matched one component at a time) and do not match a leading
++// ".", "\" escapes the next character and "[" starts a bracket expression.
++//
++// The extended patterns understood by fnmatch with FNM_EXTMATCH
++// ("?(...)", "*(...)", "+(...)", "@(...)" and "!(...)") are not supported and
++// are reported as an error rather than matched differently from unsquashfs.
++func matchComponent(pattern, name string) (bool, error) {
++	if hasExtglob(pattern) {
++		return false, fmt.Errorf("unsupported wildcard pattern %q: extended patterns are not supported", pattern)
++	}
++	return fnmatch(pattern, name, true), nil
++}
++
++func hasExtglob(pattern string) bool {
++	for i := 0; i+1 < len(pattern); i++ {
++		if pattern[i] == '\\' {
++			i++
++			continue
++		}
++		switch pattern[i] {
++		case '?', '*', '+', '@', '!':
++			if pattern[i+1] == '(' {
++				return true
++			}
++		}
++	}
++	return false
++}
++
++// fnmatch matches a single path component. atStart tells whether position 0
++// of name is the start of the string (for FNM_PERIOD, wildcards never match a
++// leading ".").
++func fnmatch(pattern, name string, atStart bool) bool {
++	for len(pattern) > 0 {
++		switch pattern[0] {
++		case '\\':
++			if len(pattern) < 2 {
++				// trailing backslash matches a literal backslash
++				pattern = pattern[1:]
++				if len(name) == 0 || name[0] != '\\' {
++					return false
++				}
++				name = name[1:]
++				atStart = false
++				continue
++			}
++			pattern = pattern[1:]
++		case '?':
++			if len(name) == 0 {
++				return false
++			}
++			if atStart && name[0] == '.' {
++				return false
++			}
++			pattern = pattern[1:]
++			name = name[1:]
++			atStart = false
++			continue
++		case '*':
++			// collapse consecutive stars
++			for len(pattern) > 0 && pattern[0] == '*' {
++				pattern = pattern[1:]
++			}
++			if len(pattern) == 0 {
++				if atStart && len(name) > 0 && name[0] == '.' {
++					return false
++				}
++				return true
++			}
++			for i := 0; i <= len(name); i++ {
++				if atStart && i == 0 && len(name) > 0 && name[0] == '.' {
++					break
++				}
++				if fnmatch(pattern, name[i:], false) {
++					return true
++				}
++			}
++			return false
++		case '[':
++			if len(name) == 0 {
++				return false
++			}
++			if atStart && name[0] == '.' {
++				return false
++			}
++			rest, ok := matchBracket(pattern, name[0])
++			if !ok {
++				return false
++			}
++			pattern = rest
++			name = name[1:]
++			atStart = false
++			continue
++		}
++		if len(name) == 0 || name[0] != pattern[0] {
++			return false
++		}
++		pattern = pattern[1:]
++		name = name[1:]
++		atStart = false
++	}
++	return len(name) == 0
++}
++
++// matchBracket matches one character against the bracket expression at the
++// start of pattern ("[...]"). It returns the pattern after the closing bracket.
++func matchBracket(pattern string, ch byte) (rest string, ok bool) {
++	// pattern[0] == '['
++	p := pattern[1:]
++	negate := false
++	if len(p) > 0 && (p[0] == '!' || p[0] == '^') {
++		negate = true
++		p = p[1:]
++	}
++	matched := false
++	first := true
++	for len(p) > 0 {
++		if p[0] == ']' && !first {
++			p = p[1:]
++			if negate {
++				return p, !matched
++			}
++			return p, matched
++		}
++		first = false
++		var lo byte
++		if p[0] == '\\' && len(p) > 1 {
++			p = p[1:]
++		}
++		lo = p[0]
++		p = p[1:]
++		if len(p) >= 2 && p[0] == '-' && p[1] != ']' {
++			hi := p[1]
++			p = p[2:]
++			if lo <= ch && ch <= hi {
++				matched = true
++			}
++			continue
++		}
++		if lo == ch {
++			matched = true
++		}
++	}
++	// unterminated bracket expression: fnmatch treats "[" as a literal
++	if pattern[0] == ch {
++		return pattern[1:], true
++	}
++	return pattern, false
++}
++
++// Install installs an EROFS snap file through an appropriate method.
++func (s *Snap) Install(targetPath, mountDir string, opts *snap.InstallOptions) (bool, error) {
++	return squashfs.InstallContainer(s, s.path, targetPath, mountDir, opts)
++}
++
+ // BuildOpts carries the options for building an EROFS image.
+ type BuildOpts struct {
+ 	SnapType     string
+@@ -700,6 +815,62 @@ func excludeRegexps(excludeFiles []string) ([]string, error) {
+ 	return regexps, nil
+ }
+ 
++// buildUUID derives a deterministic UUID for an image from the content of the
++// source tree and the build parameters, so that different snaps get different
++// UUIDs while rebuilding the same tree with the same options yields the same
++// image. It is a version 8 (custom, RFC 9562) UUID whose 128 bits are taken
++// from a SHA-256 digest; EROFS does not use the UUID to identify or mount an
++// image, so its only requirement is to be unique enough to tell images apart.
++func buildUUID(sourceDir string, opts *BuildOpts, buildTime time.Time, compression string) (string, error) {
++	h := sha256.New()
++	fmt.Fprintf(h, "snapd-erofs-build-v1\n%s\n%s\n%d\n", opts.SnapType, compression, buildTime.Unix())
++
++	// A digest of the tree metadata plus symlink targets is enough to
++	// tell snaps apart: the content itself is covered by the build
++	// inputs that produce it.
++	var lines []string
++	err := filepath.Walk(sourceDir, func(p string, fi os.FileInfo, err error) error {
++		if err != nil {
++			return err
++		}
++		rel, err := filepath.Rel(sourceDir, p)
++		if err != nil {
++			return err
++		}
++		mode := fi.Mode()
++		line := fmt.Sprintf("%s\x00%o\x00%d\x00%d\x00%d", rel, uint32(mode), fi.Size(), fi.ModTime().UnixNano(), fi.Sys().(*syscall.Stat_t).Uid)
++		if mode&os.ModeSymlink != 0 {
++			target, err := os.Readlink(p)
++			if err != nil {
++				return err
++			}
++			line += "\x00" + target
++		}
++		lines = append(lines, line)
++		return nil
++	})
++	if err != nil {
++		return "", err
++	}
++	sort.Strings(lines)
++	for _, line := range lines {
++		io.WriteString(h, line)
++		h.Write([]byte{0})
++	}
++
++	sum := h.Sum(nil)
++	uuid := make([]byte, 16)
++	copy(uuid, sum[:16])
++	uuid[6] = (uuid[6] & 0x0f) | 0x80 // version 8 (custom)
++	uuid[8] = (uuid[8] & 0x3f) | 0x80 // RFC 4122 variant
++	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
++		binary.BigEndian.Uint32(uuid[0:4]),
++		binary.BigEndian.Uint16(uuid[4:6]),
++		binary.BigEndian.Uint16(uuid[6:8]),
++		binary.BigEndian.Uint16(uuid[8:10]),
++		uuid[10:16]), nil
++}
++
+ // Build builds the snap.
+ func (s *Snap) Build(sourceDir string, opts *BuildOpts) error {
+ 	if opts == nil {
+@@ -729,13 +900,18 @@ func (s *Snap) Build(sourceDir string, opts *BuildOpts) error {
+ 		}
+ 	}
+ 
++	uuid, err := buildUUID(sourceDir, opts, buildTime, compression)
++	if err != nil {
++		return err
++	}
++
+ 	args := []string{
+ 		"-z" + compression,
+ 		"-C16384",
+ 		"-Efragments,dedupe,ztailpacking",
+ 		"-T" + strconv.FormatInt(buildTime.Unix(), 10),
+ 		"--mkfs-time",
+-		"-U", imageUUID,
++		"-U", uuid,
+ 	}
+ 
+ 	excludes, err := excludeRegexps(opts.ExcludeFiles)
+@@ -774,26 +950,12 @@ func (s *Snap) BuildDate() time.Time {
+ // BuildDate returns the time the EROFS image was built, as recorded in its
+ // superblock.
+ func BuildDate(path string) time.Time {
+-	var t0 time.Time
+-
+-	const prefix = "Filesystem created:"
+-
+-	cmd := erofsCmd("dump.erofs", "-s", path)
+-	// dump.erofs prints the build time in local time.
+-	cmd.Env = []string{"TZ=UTC"}
+-	stdout, _, err := runCmd(cmd)
++	im, err := erofsmeta.Open(path)
+ 	if err != nil {
+-		return t0
+-	}
+-
+-	for _, line := range strings.Split(string(stdout), "\n") {
+-		if !strings.HasPrefix(line, prefix) {
+-			continue
+-		}
+-		t0, _ = time.Parse(time.ANSIC, strings.TrimSpace(strings.TrimPrefix(line, prefix)))
+-		return t0
++		return time.Time{}
+ 	}
+-	return t0
++	defer im.Close()
++	return im.BuildTime()
+ }
+ 
+ // growSnapToMinSize pads a file to minSize with zero bytes if it is smaller.
+diff --git a/snap/erofs/erofs_test.go b/snap/erofs/erofs_test.go
+index a20b3f5640..6a35cd44a4 100644
+--- a/snap/erofs/erofs_test.go
++++ b/snap/erofs/erofs_test.go
+@@ -418,8 +418,65 @@ func (s *erofsTestSuite) TestUnpackDirectoryAndGlob(c *C) {
+ func (s *erofsTestSuite) TestUnpackNoMatch(c *C) {
+ 	sn := s.makeSnap(c, c.MkDir())
+ 
+-	err := sn.Unpack("nope*", c.MkDir())
+-	c.Assert(err, ErrorMatches, `cannot extract "nope\*".*: no matching files or directories`)
++	// like unsquashfs, a wildcard that matches nothing is not an error
++	dst := c.MkDir()
++	c.Assert(sn.Unpack("nope*", dst), IsNil)
++	c.Assert(sn.Unpack("dtbs/*", dst), IsNil)
++	entries, err := os.ReadDir(dst)
++	c.Assert(err, IsNil)
++	c.Check(entries, HasLen, 0)
++}
++
++// TestUnpackWildcardDoesNotCrossSlash checks the unsquashfs semantics: "*"
++// does not match across a "/", so "*.txt" only matches top-level names.
++func (s *erofsTestSuite) TestUnpackWildcardDoesNotCrossSlash(c *C) {
++	tree := c.MkDir()
++	c.Assert(os.MkdirAll(filepath.Join(tree, "sub"), 0755), IsNil)
++	c.Assert(os.WriteFile(filepath.Join(tree, "top.txt"), []byte("top\n"), 0644), IsNil)
++	c.Assert(os.WriteFile(filepath.Join(tree, "sub", "inner.txt"), []byte("inner\n"), 0644), IsNil)
++	c.Assert(os.WriteFile(filepath.Join(tree, ".hidden"), []byte("hidden\n"), 0644), IsNil)
++
++	sn := erofs.New(filepath.Join(c.MkDir(), "foo.snap"))
++	c.Assert(sn.Build(tree, &erofs.BuildOpts{SnapType: "app"}), IsNil)
++	s.AddCleanup(sn.Close)
++
++	dst := c.MkDir()
++	c.Assert(sn.Unpack("*.txt", dst), IsNil)
++	c.Check(osutil.FileExists(filepath.Join(dst, "top.txt")), Equals, true)
++	c.Check(osutil.FileExists(filepath.Join(dst, "sub", "inner.txt")), Equals, false)
++
++	// a leading "." is only matched explicitly (FNM_PERIOD)
++	dst = c.MkDir()
++	c.Assert(sn.Unpack("*hidden", dst), IsNil)
++	c.Check(osutil.FileExists(filepath.Join(dst, ".hidden")), Equals, false)
++	c.Assert(sn.Unpack(".*", dst), IsNil)
++	c.Check(osutil.FileExists(filepath.Join(dst, ".hidden")), Equals, true)
++}
++
++// TestUnpackExtglobUnsupported checks that extended fnmatch patterns, which
++// this implementation does not replicate, are reported instead of being
++// matched differently from unsquashfs.
++func (s *erofsTestSuite) TestUnpackExtglobUnsupported(c *C) {
++	sn := s.makeSnap(c, c.MkDir())
++
++	err := sn.Unpack("@(data.bin|empty)", c.MkDir())
++	c.Assert(err, ErrorMatches, `cannot extract "@\(data.bin\|empty\)".*: unsupported wildcard pattern.*`)
++}
++
++func (s *erofsTestSuite) TestUnpackNoTempDir(c *C) {
++	sn := s.makeSnap(c, c.MkDir())
++
++	// Unpack used to extract the image to a temporary directory first;
++	// make sure nothing is written outside the destination.
++	tmpDir := c.MkDir()
++	os.Setenv("TMPDIR", tmpDir)
++	defer os.Unsetenv("TMPDIR")
++
++	dst := c.MkDir()
++	c.Assert(sn.Unpack("*", dst), IsNil)
++	entries, err := os.ReadDir(tmpDir)
++	c.Assert(err, IsNil)
++	c.Check(entries, HasLen, 0)
+ }
+ 
+ func (s *erofsTestSuite) TestInstall(c *C) {
+@@ -566,6 +623,64 @@ func (s *erofsTestSuite) TestBuildBadSource(c *C) {
+ 	c.Assert(err, ErrorMatches, ".*does-not-exist/: no such file or directory")
+ }
+ 
++// captureBuildUUIDs builds the given trees with the mocked mkfs.erofs and
++// returns the UUIDs passed to it.
++func (s *erofsTestSuite) captureBuildUUIDs(c *C, trees ...string) []string {
++	argsFile := filepath.Join(c.MkDir(), "args")
++	mock := testutil.MockCommand(c, "mkfs.erofs", `#!/bin/sh
++printf '%s\n' "$@" > "$MOCK_MKFS_ARGS"
++prev=""
++out=""
++for a in "$@"; do out="$prev"; prev="$a"; done
++: > "$out"
++`)
++	defer mock.Restore()
++	os.Setenv("MOCK_MKFS_ARGS", argsFile)
++	defer os.Unsetenv("MOCK_MKFS_ARGS")
++
++	var uuids []string
++	for i, tree := range trees {
++		if err := os.Remove(argsFile); err != nil && !os.IsNotExist(err) {
++			c.Assert(err, IsNil)
++		}
++		sn := erofs.New(filepath.Join(c.MkDir(), fmt.Sprintf("foo-%d.snap", i)))
++		c.Assert(sn.Build(tree, &erofs.BuildOpts{SnapType: "app"}), IsNil)
++		content, err := os.ReadFile(argsFile)
++		c.Assert(err, IsNil)
++		args := strings.Split(strings.TrimSpace(string(content)), "\n")
++		found := false
++		for j, a := range args {
++			if a == "-U" {
++				uuids = append(uuids, args[j+1])
++				found = true
++				break
++			}
++		}
++		c.Assert(found, Equals, true)
++	}
++	return uuids
++}
++
++// TestBuildUUIDDerived checks that the image UUID is derived from the build
++// content instead of being a fixed value for every snap.
++func (s *erofsTestSuite) TestBuildUUIDDerived(c *C) {
++	os.Setenv("SOURCE_DATE_EPOCH", "1700000000")
++	defer os.Unsetenv("SOURCE_DATE_EPOCH")
++
++	tree1 := makeSnapTree(c)
++	tree2 := makeSnapTree(c)
++	// give the two trees different content
++	c.Assert(os.WriteFile(filepath.Join(tree2, "extra"), []byte("extra\n"), 0644), IsNil)
++
++	uuids := s.captureBuildUUIDs(c, tree1, tree1, tree2)
++	c.Check(uuids[0], Equals, uuids[1])
++	c.Check(uuids[0], Not(Equals), uuids[2])
++	// version 8 (custom) UUID with the RFC 4122 variant
++	c.Check(uuids[0], Matches, `^[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
++	// not the old fixed UUID
++	c.Check(uuids[0], Not(Equals), "b6c1b2b0-0f7e-4b8a-9d1e-6f5d8a3c7e21")
++}
++
+ func (s *erofsTestSuite) TestBuildBelowMinimumSize(c *C) {
+ 	// the smallest possible image is padded to MinimumSnapSize
+ 	tree := c.MkDir()
+@@ -617,9 +732,10 @@ func (s *erofsTestSuite) TestCrossFormatListDir(c *C) {
+ 	erofsSn := s.makeSnap(c, dir)
+ 	squashfsSn := s.makeSquashfsSnap(c, dir)
+ 
+-	// squashfs.ListDir(".") returns nothing, so the image root is not
+-	// compared; names are compared sorted as the two tools do not
+-	// guarantee an order.
++	// squashfs.ListDir(".") returns nothing (unsquashfs' -ls does not
++	// list the directory itself), so the image root is compared
++	// separately in TestListDirRoot; names are compared sorted as the
++	// two tools do not guarantee an order.
+ 	for _, d := range []string{"meta", "meta/hooks", "nested", "dir with space"} {
+ 		names1, err := erofsSn.ListDir(d)
+ 		c.Assert(err, IsNil, Commentf(d))
+@@ -631,6 +747,51 @@ func (s *erofsTestSuite) TestCrossFormatListDir(c *C) {
+ 	}
+ }
+ 
++// TestListDirRoot checks that ListDir(".") lists the root of the image.
++func (s *erofsTestSuite) TestListDirRoot(c *C) {
++	sn := s.makeSnap(c, c.MkDir())
++
++	for _, p := range []string{".", "/", ""} {
++		names, err := sn.ListDir(p)
++		c.Assert(err, IsNil, Commentf("%q", p))
++		sort.Strings(names)
++		c.Check(names, DeepEquals, []string{
++			"data-hard", "data.bin", "dir with space", "empty",
++			"meta", "nested", "setuid-bin",
++		}, Commentf("%q", p))
++	}
++}
++
++// TestListDirNotExist checks that ListDir on a missing directory fails with a
++// not-exist error. The squashfs backend silently returns an empty list here,
++// because unsquashfs exits successfully when its extract path does not exist;
++// the EROFS backend reports the missing path instead (a divergence that is
++// intentional: callers like AddImplicitHooksFromContainer treat an error as
++// "no hooks" either way).
++func (s *erofsTestSuite) TestListDirNotExist(c *C) {
++	sn := s.makeSnap(c, c.MkDir())
++
++	_, err := sn.ListDir("meta/non-existent")
++	c.Assert(err, NotNil)
++	c.Check(os.IsNotExist(err), Equals, true)
++	c.Check(errors.Is(err, os.ErrNotExist), Equals, true)
++}
++
++// TestCrossFormatLstatNotExist checks that Lstat on a missing path fails with
++// a not-exist error for both formats.
++func (s *erofsTestSuite) TestCrossFormatLstatNotExist(c *C) {
++	dir := c.MkDir()
++	erofsSn := s.makeSnap(c, dir)
++	squashfsSn := s.makeSquashfsSnap(c, dir)
++
++	_, err := erofsSn.Lstat("meta/non-existent")
++	c.Assert(err, NotNil)
++	c.Check(os.IsNotExist(err), Equals, true)
++	_, err = squashfsSn.Lstat("meta/non-existent")
++	c.Assert(err, NotNil)
++	c.Check(os.IsNotExist(err), Equals, true)
++}
++
+ func (s *erofsTestSuite) TestCrossFormatLstat(c *C) {
+ 	dir := c.MkDir()
+ 	erofsSn := s.makeSnap(c, dir)
+@@ -717,12 +878,17 @@ func (s *erofsTestSuite) TestCrossFormatUnpack(c *C) {
+ 	}
+ }
+ 
+-// TestCrossFormatReadFileSymlinks checks that ReadFile treats symlinks like
+-// the squashfs implementation does: unsquashfs extracts only the requested
+-// path, so a relative target that was not extracted cannot be read, while an
+-// absolute target is resolved on the host (a bug, but the behaviour must be
+-// the same for both formats).
+-func (s *erofsTestSuite) TestCrossFormatReadFileSymlinks(c *C) {
++// TestCrossFormatReadFileSymlinksParity documents that ReadFile on a symlink
++// resolves like the squashfs implementation does: unsquashfs extracts only
++// the requested path, so a relative target that was not extracted cannot be
++// read, while an absolute target is resolved on the host.
++//
++// SECURITY NOTE: this behaviour is not desirable - it lets the content of a
++// snap image make snapd read arbitrary files from the host when ReadFile is
++// called on a malicious symlink - it is only kept because the squashfs backend
++// behaves the same way today and callers may depend on it. Do not treat this
++// test as a specification of what EROFS support should do.
++func (s *erofsTestSuite) TestCrossFormatReadFileSymlinksParity(c *C) {
+ 	if _, err := exec.LookPath("mksquashfs"); err != nil {
+ 		c.Skip("mksquashfs not available")
+ 	}

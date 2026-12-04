@@ -1,0 +1,41 @@
+From d7234f87ca4fa480c55a11b1e7c14d923b43d519 Mon Sep 17 00:00:00 2001
+From: Chris Bainbridge <chris.bainbridge@canonical.com>
+Date: Sun, 29 Nov 2026 16:05:49 +0000
+Subject: [PATCH 05/25] snap/erofs: test the Install unpack-for-tests hook
+
+Install must unpack the image into the mount directory when
+SNAPPY_SQUASHFS_UNPACK_FOR_TESTS is set, as the tests cannot mount a
+snap. This also covers Unpack("*") going through the shared
+InstallContainer helper.
+
+(cherry picked from commit 152693c455c89c7ca417b6cbd1a6e020d6563c44)
+(cherry picked from commit 52122a8e823f0f761cad71441adf468bdb729028)
+(cherry picked from commit 8c689689b5e8921c5f4c55f624fb8ad6ce19f0ea)
+---
+ snap/erofs/erofs_test.go | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/snap/erofs/erofs_test.go b/snap/erofs/erofs_test.go
+index 10ad1fa25a..dbb6ab4da3 100644
+--- a/snap/erofs/erofs_test.go
++++ b/snap/erofs/erofs_test.go
+@@ -441,6 +441,19 @@ func (s *erofsTestSuite) TestInstall(c *C) {
+ 	c.Check(os.SameFile(st1, st2), Equals, true)
+ }
+ 
++func (s *erofsTestSuite) TestInstallUnpackForTests(c *C) {
++	sn := s.makeSnap(c, c.MkDir())
++
++	// the tests cannot mount a snap, so the test hook unpacks it instead
++	os.Setenv("SNAPPY_SQUASHFS_UNPACK_FOR_TESTS", "1")
++	defer os.Unsetenv("SNAPPY_SQUASHFS_UNPACK_FOR_TESTS")
++
++	mountDir := filepath.Join(c.MkDir(), "mnt")
++	_, err := sn.Install(filepath.Join(c.MkDir(), "target.snap"), mountDir, nil)
++	c.Assert(err, IsNil)
++	c.Check(filepath.Join(mountDir, "meta/snap.yaml"), testutil.FileEquals, "name: foo\nversion: 1\n")
++}
++
+ func (s *erofsTestSuite) TestInstallNothingToDo(c *C) {
+ 	sn := s.makeSnap(c, c.MkDir())
+ 

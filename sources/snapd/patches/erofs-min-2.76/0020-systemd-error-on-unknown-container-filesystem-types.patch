@@ -1,0 +1,352 @@
+From bf767cd882cc304418d0c7d25efbf00129df3b8a Mon Sep 17 00:00:00 2001
+From: Chris Bainbridge <chris.bainbridge@canonical.com>
+Date: Sun, 29 Nov 2026 17:38:43 +0000
+Subject: [PATCH 20/27] systemd: error on unknown container filesystem types
+
+fsMountOptions, fsTypeStandardOptions and HostFsTypeAndMountOptions
+returned no options (in particular no "ro") for a filesystem type they
+did not know, and HostFsTypeAndMountOptions silently returned the input
+type unmapped. Adding a container format therefore silently produced
+mount units without the options every snap needs.
+
+Make an unknown container type an error everywhere, including the
+mount-unit configuration in systemd and in the preseed emulation, and
+propagate it from the callers (gadget install, preseed, snap-bootstrap).
+
+An empty type is only accepted when the mount is a bind mount of a snap
+directory ("snap try"), which has no container format by design; that
+case keeps "nodev,bind" options. The test cases that used "ext4" as a
+stand-in for "some other filesystem" now expect the error, and the bind
+mount case uses the empty type it really has.
+
+Also fix the comment about xattrs above fsMountOptions: base snaps do
+carry xattrs (capabilities), only app snaps are built without them, and
+labelling the whole mount is correct either way.
+
+(cherry picked from commit 407a85e2e84e9f49313924a0c9b39a725cf28326)
+---
+ cmd/snap-bootstrap/initramfs_systemd_mount.go | 10 ++-
+ gadget/install/content.go                     |  5 +-
+ image/preseed/preseed_linux.go                |  7 +-
+ systemd/emulation.go                          | 18 ++++-
+ systemd/systemd.go                            | 67 +++++++++++++------
+ systemd/systemd_test.go                       | 45 +++++++++----
+ 6 files changed, 113 insertions(+), 39 deletions(-)
+
+diff --git a/cmd/snap-bootstrap/initramfs_systemd_mount.go b/cmd/snap-bootstrap/initramfs_systemd_mount.go
+index ffb00629f3..63c531705c 100644
+--- a/cmd/snap-bootstrap/initramfs_systemd_mount.go
++++ b/cmd/snap-bootstrap/initramfs_systemd_mount.go
+@@ -441,7 +441,10 @@ func writeInitramfsMountUnit(what, where string, utype unitType, fsType string)
+ 	case bindUnit:
+ 		unit = fmt.Sprintf(driversUnit, what, where)
+ 	case containerUnitType:
+-		hostFsType, options := systemd.HostFsTypeAndMountOptions(fsType)
++		hostFsType, options, err := systemd.HostFsTypeAndMountOptions(fsType)
++		if err != nil {
++			return err
++		}
+ 		unit = fmt.Sprintf(containerUnit, what, where, hostFsType, strings.Join(options, ","))
+ 	default:
+ 		return fmt.Errorf("internal error, unknown unit type %s", utype)
+@@ -556,7 +559,10 @@ func writeSnapMountUnit(destRoot, what, where string, unitType systemd.MountUnit
+ 	if err != nil {
+ 		return err
+ 	}
+-	hostFsType, options := systemd.HostFsTypeAndMountOptions(fsType)
++	hostFsType, options, err := systemd.HostFsTypeAndMountOptions(fsType)
++	if err != nil {
++		return err
++	}
+ 	mountOptions := &systemd.MountUnitOptions{
+ 		Lifetime:                 systemd.Persistent,
+ 		Description:              description,
+diff --git a/gadget/install/content.go b/gadget/install/content.go
+index a7e27df9c8..77f67e08d2 100644
+--- a/gadget/install/content.go
++++ b/gadget/install/content.go
+@@ -218,7 +218,10 @@ func writeContainerMountUnit(destRoot string, cpi snap.ContainerPlaceInfo) error
+ 		logger.Debugf("cannot determine container format of %q, assuming squashfs: %v", cpi.MountFile(), err)
+ 		fstype = "squashfs"
+ 	}
+-	hostFsType, options := systemd.HostFsTypeAndMountOptions(fstype)
++	hostFsType, options, err := systemd.HostFsTypeAndMountOptions(fstype)
++	if err != nil {
++		return err
++	}
+ 	mountOptions := &systemd.MountUnitOptions{
+ 		Lifetime:                 systemd.Persistent,
+ 		Description:              cpi.MountDescription(),
+diff --git a/image/preseed/preseed_linux.go b/image/preseed/preseed_linux.go
+index facdca0709..01a3c17835 100644
+--- a/image/preseed/preseed_linux.go
++++ b/image/preseed/preseed_linux.go
+@@ -503,8 +503,11 @@ func mountSnapdSnap(rootDir string, coreSnapPath string) (cleanup func(), err er
+ 	containerFsType, err := snapfile.MountFsType(coreSnapPath)
+ 	if err != nil {
+ 		logger.Debugf("cannot determine the container format of %q, assuming squashfs: %v", coreSnapPath, err)
+-	} else if containerFsType == "erofs" {
+-		fstype, fsopts = systemd.HostFsTypeAndMountOptions(containerFsType)
++	} else if containerFsType != "" {
++		fstype, fsopts, err = systemd.HostFsTypeAndMountOptions(containerFsType)
++		if err != nil {
++			return nil, err
++		}
+ 	}
+ 	mountArgs := []string{"-t", fstype, "-o", strings.Join(fsopts, ","), coreSnapPath, where}
+ 	cmd := exec.Command("mount", mountArgs...)
+diff --git a/systemd/emulation.go b/systemd/emulation.go
+index 55cf5f82a3..dfb2876ed6 100644
+--- a/systemd/emulation.go
++++ b/systemd/emulation.go
+@@ -130,7 +130,18 @@ func (s *emulation) ConfigureMountUnitOptions(o *MountUnitOptions, fstype string
+ 	// a host different to where this is running (the one used while
+ 	// creating the preseeding tarball). Here we assume that the final
+ 	// target is not a container.
+-	o.Options = append(fsMountOptions(fstype), fsTypeStandardOptions(fstype)...)
++	if fstype == "" {
++		return fmt.Errorf("internal error: no container filesystem type for %q", o.What)
++	}
++	options, err := fsMountOptions(fstype)
++	if err != nil {
++		return err
++	}
++	standardOptions, err := fsTypeStandardOptions(fstype)
++	if err != nil {
++		return err
++	}
++	o.Options = append(options, standardOptions...)
+ 
+ 	return nil
+ }
+@@ -167,7 +178,10 @@ func (s *emulation) EnsureMountUnitFile(unitOptions *MountUnitOptions) (string,
+ 	// systemd.EnsureMountUnitFile. For instance, when preseeding in a lxd
+ 	// container, the snap will be mounted with fuse, but mount unit will
+ 	// use squashfs.
+-	hostFsType, actualOptions := HostFsTypeAndMountOptions(unitOptions.Fstype)
++	hostFsType, actualOptions, err := HostFsTypeAndMountOptions(unitOptions.Fstype)
++	if err != nil {
++		return "", err
++	}
+ 	if modified == MountUpdated && mounted {
+ 		actualOptions = append(actualOptions, "remount")
+ 	}
+diff --git a/systemd/systemd.go b/systemd/systemd.go
+index d93b35f612..171760bee2 100644
+--- a/systemd/systemd.go
++++ b/systemd/systemd.go
+@@ -1523,19 +1523,24 @@ func EnsureMountUnitFileContent(u *MountUnitOptions) (mountUnitName string, modi
+ 	return filepath.Base(mu), modified, nil
+ }
+ 
+-func fsMountOptions(fstype string) []string {
++func fsMountOptions(fstype string) ([]string, error) {
++	switch fstype {
++	case "squashfs", "erofs":
++	default:
++		return nil, fmt.Errorf("internal error: unknown container filesystem type %q", fstype)
++	}
+ 	options := []string{"nodev"}
+-	// Both squashfs and EROFS images built for snaps carry no xattrs, so
+-	// the files in them would be unlabeled and access would be denied
+-	// under SELinux; label the whole mount instead.
+-	if fstype == "squashfs" || fstype == "erofs" {
+-		if selinux.ProbedLevel() != selinux.Unsupported {
+-			if mountCtx := selinux.SnapMountContext(); mountCtx != "" {
+-				options = append(options, "context="+mountCtx)
+-			}
++	// App snaps are built without xattrs (mksquashfs -no-xattrs /
++	// mkfs.erofs -x-1), so their files have no security.selinux label and
++	// would be denied under SELinux; label the whole mount instead. Base
++	// snaps keep their xattrs, but labeling the mount is still correct
++	// there, so this does not depend on the snap type.
++	if selinux.ProbedLevel() != selinux.Unsupported {
++		if mountCtx := selinux.SnapMountContext(); mountCtx != "" {
++			options = append(options, "context="+mountCtx)
+ 		}
+ 	}
+-	return options
++	return options, nil
+ }
+ 
+ // erofsStandardOptions returns the base mount options for EROFS snaps. They
+@@ -1562,22 +1567,27 @@ func erofsFsType() (fstype string, options []string) {
+ }
+ 
+ // fsTypeStandardOptions returns the standard mount options for a snap
+-// container of the given filesystem type, or nil if the type has none.
+-func fsTypeStandardOptions(fstype string) []string {
++// container of the given filesystem type. An unknown type is an error rather
++// than an empty option list, so that a new container format cannot silently
++// lose the options (in particular "ro") that every snap needs.
++func fsTypeStandardOptions(fstype string) ([]string, error) {
+ 	switch fstype {
+ 	case "squashfs":
+-		return squashfs.StandardOptions()
++		return squashfs.StandardOptions(), nil
+ 	case "erofs":
+-		return erofsStandardOptions()
++		return erofsStandardOptions(), nil
+ 	}
+-	return nil
++	return nil, fmt.Errorf("internal error: unknown container filesystem type %q", fstype)
+ }
+ 
+ // HostFsTypeAndMountOptions returns filesystem type and options to actually
+ // mount the given fstype at runtime, i.e. it determines if fuse should be used
+-// for squashfs or EROFS.
+-func HostFsTypeAndMountOptions(fstype string) (hostFsType string, options []string) {
+-	options = fsMountOptions(fstype)
++// for squashfs or EROFS. An unknown container type is an error.
++func HostFsTypeAndMountOptions(fstype string) (hostFsType string, options []string, err error) {
++	options, err = fsMountOptions(fstype)
++	if err != nil {
++		return "", nil, err
++	}
+ 	hostFsType = fstype
+ 	switch fstype {
+ 	case "squashfs":
+@@ -1589,7 +1599,7 @@ func HostFsTypeAndMountOptions(fstype string) (hostFsType string, options []stri
+ 		options = append(options, newOptions...)
+ 		hostFsType = newFsType
+ 	}
+-	return hostFsType, options
++	return hostFsType, options, nil
+ }
+ 
+ func (s *systemd) ConfigureMountUnitOptions(o *MountUnitOptions, fstype string, startBeforeDrivers bool) error {
+@@ -1603,7 +1613,24 @@ func (s *systemd) ConfigureMountUnitOptions(o *MountUnitOptions, fstype string,
+ 		return errors.New(`internal error: cannot configure mount unit options: "Options" cannot be set`)
+ 	}
+ 
+-	hostFsType, fsOpts := HostFsTypeAndMountOptions(fstype)
++	// A snap directory ("snap try") has no container format and is
++	// bind mounted; for a container the type must be known, so that the
++	// standard mount options (in particular "ro") are never silently
++	// dropped.
++	var hostFsType string
++	var fsOpts []string
++	if fstype == "" {
++		if !osutil.IsDirectory(o.What) {
++			return fmt.Errorf("internal error: no container filesystem type for %q", o.What)
++		}
++		fsOpts = []string{"nodev"}
++	} else {
++		var err error
++		hostFsType, fsOpts, err = HostFsTypeAndMountOptions(fstype)
++		if err != nil {
++			return err
++		}
++	}
+ 	if osutil.IsDirectory(o.What) {
+ 		fsOpts = append(fsOpts, "bind")
+ 		hostFsType = "none"
+diff --git a/systemd/systemd_test.go b/systemd/systemd_test.go
+index 0a6b194204..2a3579c98e 100644
+--- a/systemd/systemd_test.go
++++ b/systemd/systemd_test.go
+@@ -1307,17 +1307,34 @@ exit 0
+ 	`)
+ 	defer erofsfuseCmd.Restore()
+ 
+-	hostFsType, options := systemd.HostFsTypeAndMountOptions("erofs")
++	hostFsType, options, err := systemd.HostFsTypeAndMountOptions("erofs")
++	c.Assert(err, IsNil)
+ 	c.Check(hostFsType, Equals, "fuse.erofsfuse")
+ 	c.Check(options, DeepEquals, []string{"nodev", "ro", "x-gdu.hide", "x-gvfs-hide", "allow_other"})
+ 
+ 	// Without erofsfuse there is no fuse fallback for EROFS.
+ 	erofsfuseCmd.Restore()
+-	hostFsType, options = systemd.HostFsTypeAndMountOptions("erofs")
++	hostFsType, options, err = systemd.HostFsTypeAndMountOptions("erofs")
++	c.Assert(err, IsNil)
+ 	c.Check(hostFsType, Equals, "erofs")
+ 	c.Check(options, DeepEquals, []string{"nodev", "ro", "x-gdu.hide", "x-gvfs-hide"})
+ }
+ 
++// TestHostFsTypeAndMountOptionsUnknown checks that an unknown container type
++// is an error instead of silently dropping the standard mount options.
++func (s *SystemdTestSuite) TestHostFsTypeAndMountOptionsUnknown(c *C) {
++	_, _, err := systemd.HostFsTypeAndMountOptions("btrfs")
++	c.Check(err, ErrorMatches, `internal error: unknown container filesystem type "btrfs"`)
++}
++
++func (s *SystemdTestSuite) TestConfigureMountUnitOptionsUnknown(c *C) {
++	sysd := NewUnderRoot(dirs.GlobalRootDir, SystemMode, nil)
++	err := sysd.ConfigureMountUnitOptions(&systemd.MountUnitOptions{
++		What: c.MkDir(),
++	}, "btrfs", false)
++	c.Check(err, ErrorMatches, `internal error: unknown container filesystem type "btrfs"`)
++}
++
+ func (s *SystemdTestSuite) TestConfigureMountUnitOptions(c *C) {
+ 	sysd := NewUnderRoot(dirs.GlobalRootDir, SystemMode, nil)
+ 
+@@ -1345,28 +1362,28 @@ func (s *SystemdTestSuite) TestConfigureMountUnitOptions(c *C) {
+ 			testOpts: systemd.MountUnitOptions{
+ 				Lifetime:                 systemd.Persistent,
+ 				Description:              "Mount unit for foo, revision 42",
+-				What:                     mockSnapPath,
++				What:                     mockWhatDir,
+ 				Where:                    "/snap/snapname/123",
+ 				PreventRestartIfModified: true,
+ 				EnsureStartIfUnchanged:   true,
+ 				Origin:                   "origin",
+ 				RootDir:                  "/root/dir",
+ 			},
+-			fstype:             "ext4",
++			// a snap directory ("snap try"): no container, bind mount
++			fstype:             "",
+ 			startBeforeDrivers: false,
+ 			expectedOpts: systemd.MountUnitOptions{
+ 				Lifetime:                 systemd.Persistent,
+ 				Description:              "Mount unit for foo, revision 42",
+-				What:                     mockSnapPath,
++				What:                     mockWhatDir,
+ 				Where:                    "/snap/snapname/123",
+ 				PreventRestartIfModified: true,
+ 				EnsureStartIfUnchanged:   true,
+ 				Origin:                   "origin",
+ 				RootDir:                  "/root/dir",
+ 				MountUnitType:            RegularMountUnit,
+-				// overridden by fstype="ext4"
+-				Fstype:  "ext4",
+-				Options: []string{"nodev"},
++				Fstype:                   "none",
++				Options:                  []string{"nodev", "bind"},
+ 			},
+ 		},
+ 		{
+@@ -1380,7 +1397,7 @@ func (s *SystemdTestSuite) TestConfigureMountUnitOptions(c *C) {
+ 				Origin:                   "origin",
+ 				RootDir:                  "/root/dir",
+ 			},
+-			fstype:             "ext4",
++			fstype:             "",
+ 			startBeforeDrivers: false,
+ 			expectedOpts: systemd.MountUnitOptions{
+ 				Lifetime:                 systemd.Persistent,
+@@ -1392,9 +1409,8 @@ func (s *SystemdTestSuite) TestConfigureMountUnitOptions(c *C) {
+ 				Origin:                   "origin",
+ 				RootDir:                  "/root/dir",
+ 				MountUnitType:            RegularMountUnit,
+-				// overridden by fstype="ext4"
+-				Fstype:  "none", // because "What" is a directory
+-				Options: []string{"nodev", "bind"},
++				Fstype:                   "none", // because "What" is a directory
++				Options:                  []string{"nodev", "bind"},
+ 			},
+ 		},
+ 		{
+@@ -1489,6 +1505,11 @@ func (s *SystemdTestSuite) TestConfigureMountUnitOptionsErrors(c *C) {
+ 	}
+ 	err = sysd.ConfigureMountUnitOptions(mountOptions, "squashfs", false)
+ 	c.Assert(err, ErrorMatches, `internal error: cannot configure mount unit options: "Options" cannot be set`)
++
++	// an empty fstype is only acceptable for a bind-mounted snap directory
++	mountOptions = &systemd.MountUnitOptions{What: "/var/lib/snappy/snaps/foo_1.0.snap"}
++	err = sysd.ConfigureMountUnitOptions(mountOptions, "", false)
++	c.Assert(err, ErrorMatches, `internal error: no container filesystem type for .*`)
+ }
+ 
+ func (s *SystemdTestSuite) TestEnsureMountUnitUnchanged(c *C) {

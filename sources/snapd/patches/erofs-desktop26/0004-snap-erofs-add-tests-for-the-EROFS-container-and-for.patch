@@ -1,0 +1,819 @@
+From 9f6d558e962184fc7dbeebe464cf6444ec420b00 Mon Sep 17 00:00:00 2001
+From: Chris Bainbridge <chris.bainbridge@canonical.com>
+Date: Sun, 29 Nov 2026 16:05:01 +0000
+Subject: [PATCH 04/25] snap/erofs: add tests for the EROFS container and
+ format detection
+
+Test detection on a real image and on files that must not match (a
+squashfs image, empty, truncated and random files, a directory), and
+check that snapfile.Open still picks squashfs for squashfs images now
+that EROFS is registered.
+
+Exercise every snap.Container method against an image built from a tree
+containing regular and empty files, nested directories, a symlink, hard
+links, a setuid binary, a filename with spaces and meta/snap.yaml.
+
+The cross-format tests build the same tree as both an EROFS and a
+squashfs image and compare Walk, ListDir, Lstat, ReadFile, ReadLink and
+Unpack results, including wildcard patterns. Tests skip when the
+erofs-utils or squashfs-tools binaries are not installed.
+
+(cherry picked from commit 0e6963d18f3e27acee585431060517e05053f88b)
+(cherry picked from commit a44e74819a3169cd6caa99d1194e079c696e465a)
+(cherry picked from commit 109fd194c5e1c421c679cc2e43521f6e430bc669)
+---
+ snap/erofs/erofs_test.go       | 693 +++++++++++++++++++++++++++++++++
+ snap/snapfile/snapfile_test.go |  68 ++++
+ 2 files changed, 761 insertions(+)
+ create mode 100644 snap/erofs/erofs_test.go
+
+diff --git a/snap/erofs/erofs_test.go b/snap/erofs/erofs_test.go
+new file mode 100644
+index 0000000000..10ad1fa25a
+--- /dev/null
++++ b/snap/erofs/erofs_test.go
+@@ -0,0 +1,693 @@
++// -*- Mode: Go; indent-tabs-mode: t -*-
++
++/*
++ * Copyright (C) 2026 Canonical Ltd
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 3 as
++ * published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ *
++ */
++
++package erofs_test
++
++import (
++	"errors"
++	"fmt"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"sort"
++	"strings"
++	"testing"
++	"time"
++
++	. "gopkg.in/check.v1"
++
++	"github.com/snapcore/snapd/dirs"
++	"github.com/snapcore/snapd/osutil"
++	"github.com/snapcore/snapd/snap/erofs"
++	"github.com/snapcore/snapd/snap/squashfs"
++	"github.com/snapcore/snapd/testutil"
++)
++
++// Hook up check.v1 into the "go test" runner
++func Test(t *testing.T) { TestingT(t) }
++
++type erofsTestSuite struct {
++	testutil.BaseTest
++}
++
++var _ = Suite(&erofsTestSuite{})
++
++// erofsTools are the erofs-utils binaries needed by the tests.
++var erofsTools = []string{"mkfs.erofs", "dump.erofs", "fsck.erofs"}
++
++func (s *erofsTestSuite) SetUpTest(c *C) {
++	s.BaseTest.SetUpTest(c)
++
++	for _, tool := range erofsTools {
++		if _, err := exec.LookPath(tool); err != nil {
++			c.Skip(fmt.Sprintf("%s not available", tool))
++		}
++	}
++
++	d := c.MkDir()
++	dirs.SetRootDir(d)
++	s.AddCleanup(func() { dirs.SetRootDir("") })
++	c.Assert(os.Chdir(d), IsNil)
++
++	restore := osutil.MockMountInfo("")
++	s.AddCleanup(restore)
++}
++
++// makeSnapTree creates a directory with all the content types a snap can
++// contain, including hard links and a setuid binary.
++func makeSnapTree(c *C) string {
++	dir := c.MkDir()
++
++	err := os.MkdirAll(filepath.Join(dir, "meta", "hooks"), 0755)
++	c.Assert(err, IsNil)
++	err = os.MkdirAll(filepath.Join(dir, "nested", "dir"), 0755)
++	c.Assert(err, IsNil)
++	err = os.MkdirAll(filepath.Join(dir, "dir with space"), 0755)
++	c.Assert(err, IsNil)
++
++	files := map[string]string{
++		"meta/snap.yaml":      "name: foo\nversion: 1\n",
++		"meta/hooks/foo-hook": "#!/bin/sh\n",
++		"nested/dir/file.txt": "nested content\n",
++		"dir with space/a b":  "spaced content\n",
++		"data.bin":            "some data\n",
++		"setuid-bin":          "#!/bin/sh\n",
++	}
++	for name, content := range files {
++		err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0644)
++		c.Assert(err, IsNil)
++	}
++	err = os.WriteFile(filepath.Join(dir, "empty"), nil, 0644)
++	c.Assert(err, IsNil)
++
++	// a pair of hard links
++	err = os.Link(filepath.Join(dir, "data.bin"), filepath.Join(dir, "data-hard"))
++	c.Assert(err, IsNil)
++
++	err = os.Symlink("../meta/snap.yaml", filepath.Join(dir, "nested", "link"))
++	c.Assert(err, IsNil)
++
++	err = os.Chmod(filepath.Join(dir, "setuid-bin"), 0755|os.ModeSetuid)
++	c.Assert(err, IsNil)
++
++	return dir
++}
++
++// makeSnap builds an EROFS snap from a fresh test tree.
++func (s *erofsTestSuite) makeSnap(c *C, dir string) *erofs.Snap {
++	tree := makeSnapTree(c)
++	sn := erofs.New(filepath.Join(dir, "foo.snap"))
++	err := sn.Build(tree, &erofs.BuildOpts{SnapType: "app"})
++	c.Assert(err, IsNil)
++	c.Assert(erofs.FileHasErofsHeader(sn.Path()), Equals, true)
++	s.AddCleanup(sn.Close)
++	return sn
++}
++
++// makeSquashfsSnap builds a squashfs snap from the same tree, for
++// cross-format comparisons.
++func (s *erofsTestSuite) makeSquashfsSnap(c *C, dir string) *squashfs.Snap {
++	if _, err := exec.LookPath("mksquashfs"); err != nil {
++		c.Skip("mksquashfs not available")
++	}
++	tree := makeSnapTree(c)
++	sn := squashfs.New(filepath.Join(dir, "foo.squashfs"))
++	err := sn.Build(tree, &squashfs.BuildOpts{SnapType: "app"})
++	c.Assert(err, IsNil)
++	return sn
++}
++
++func (s *erofsTestSuite) TestFileHasErofsHeader(c *C) {
++	sn := s.makeSnap(c, c.MkDir())
++	c.Check(erofs.FileHasErofsHeader(sn.Path()), Equals, true)
++}
++
++func (s *erofsTestSuite) TestNotFileHasErofsHeader(c *C) {
++	if _, err := exec.LookPath("mksquashfs"); err == nil {
++		sq := s.makeSquashfsSnap(c, c.MkDir())
++		c.Check(erofs.FileHasErofsHeader(sq.Path()), Equals, false)
++	}
++
++	data := map[string][]byte{
++		"empty":     {},
++		"short":     []byte("e2e1f5e0"),
++		"truncated": append(make([]byte, erofs.MagicOffset), 0xe2, 0xe1, 0xf5),
++		"random":    []byte(strings.Repeat("some random data, not a snap", 100)),
++		// the magic at the wrong offset must not match
++		"wrong-offset": append([]byte{0xe2, 0xe1, 0xf5, 0xe0}, make([]byte, 2048)...),
++	}
++	i := 0
++	for name, content := range data {
++		p := filepath.Join(c.MkDir(), fmt.Sprintf("file-%d", i))
++		i++
++		err := os.WriteFile(p, content, 0644)
++		c.Assert(err, IsNil, Commentf(name))
++		c.Check(erofs.FileHasErofsHeader(p), Equals, false, Commentf(name))
++	}
++
++	// a directory is not a snap
++	c.Check(erofs.FileHasErofsHeader(c.MkDir()), Equals, false)
++	// nor is a path that does not exist
++	c.Check(erofs.FileHasErofsHeader(filepath.Join(c.MkDir(), "nope")), Equals, false)
++}
++
++func (s *erofsTestSuite) TestPath(c *C) {
++	sn := erofs.New("/path/to/foo.snap")
++	c.Check(sn.Path(), Equals, "/path/to/foo.snap")
++}
++
++func (s *erofsTestSuite) TestSize(c *C) {
++	sn := s.makeSnap(c, c.MkDir())
++	size, err := sn.Size()
++	c.Assert(err, IsNil)
++	st, err := os.Stat(sn.Path())
++	c.Assert(err, IsNil)
++	c.Check(size, Equals, st.Size())
++	// images are padded to the minimum snap size
++	c.Check(size >= erofs.MinimumSnapSize, Equals, true)
++}
++
++func (s *erofsTestSuite) TestReadFile(c *C) {
++	sn := s.makeSnap(c, c.MkDir())
++
++	content, err := sn.ReadFile("meta/snap.yaml")
++	c.Assert(err, IsNil)
++	c.Check(string(content), Equals, "name: foo\nversion: 1\n")
++
++	// empty files work too
++	content, err = sn.ReadFile("empty")
++	c.Assert(err, IsNil)
++	c.Check(content, HasLen, 0)
++}
++
++func (s *erofsTestSuite) TestReadFileErrNotExist(c *C) {
++	sn := s.makeSnap(c, c.MkDir())
++
++	_, err := sn.ReadFile("meta/non-existent")
++	c.Assert(err, NotNil)
++	c.Check(os.IsNotExist(err), Equals, true)
++	c.Check(errors.Is(err, os.ErrNotExist), Equals, true)
++}
++
++func (s *erofsTestSuite) TestReadFileOnDir(c *C) {
++	sn := s.makeSnap(c, c.MkDir())
++
++	// dump.erofs --cat happily dumps the raw directory data, make sure we
++	// do not return that.
++	_, err := sn.ReadFile("meta")
++	c.Assert(err, NotNil)
++	c.Check(os.IsNotExist(err), Equals, false)
++}
++
++func (s *erofsTestSuite) TestReadLink(c *C) {
++	sn := s.makeSnap(c, c.MkDir())
++
++	target, err := sn.ReadLink("nested/link")
++	c.Assert(err, IsNil)
++	c.Check(target, Equals, "../meta/snap.yaml")
++}
++
++func (s *erofsTestSuite) TestReadLinkOnRegularFile(c *C) {
++	sn := s.makeSnap(c, c.MkDir())
++
++	_, err := sn.ReadLink("meta/snap.yaml")
++	c.Assert(err, ErrorMatches, "readlink meta/snap.yaml: invalid argument")
++}
++
++func (s *erofsTestSuite) TestLstat(c *C) {
++	sn := s.makeSnap(c, c.MkDir())
++
++	// the root of the image is "." like filepath.Walk
++	fi, err := sn.Lstat(".")
++	c.Assert(err, IsNil)
++	c.Check(fi.IsDir(), Equals, true)
++	c.Check(fi.Name(), Equals, ".")
++
++	fi, err = sn.Lstat("meta/hooks/foo-hook")
++	c.Assert(err, IsNil)
++	c.Check(fi.Name(), Equals, "foo-hook")
++	c.Check(fi.Mode().Perm(), Equals, os.FileMode(0644))
++	c.Check(fi.Size(), Equals, int64(len("#!/bin/sh\n")))
++	c.Check(fi.IsDir(), Equals, false)
++
++	fi, err = sn.Lstat("meta")
++	c.Assert(err, IsNil)
++	c.Check(fi.Name(), Equals, "meta")
++	c.Check(fi.IsDir(), Equals, true)
++
++	// symlinks are not followed
++	fi, err = sn.Lstat("nested/link")
++	c.Assert(err, IsNil)
++	c.Check(fi.Mode()&os.ModeSymlink, Equals, os.ModeSymlink)
++
++	// the setuid bit must survive the extraction
++	fi, err = sn.Lstat("setuid-bin")
++	c.Assert(err, IsNil)
++	c.Check(fi.Mode()&os.ModeSetuid, Equals, os.ModeSetuid)
++	c.Check(fi.Mode().Perm(), Equals, os.FileMode(0755))
++}
++
++func (s *erofsTestSuite) TestLstatErrNotExist(c *C) {
++	sn := s.makeSnap(c, c.MkDir())
++
++	_, err := sn.Lstat("meta/non-existent")
++	c.Check(errors.Is(err, os.ErrNotExist), Equals, true)
++}
++
++func (s *erofsTestSuite) TestListDir(c *C) {
++	sn := s.makeSnap(c, c.MkDir())
++
++	names, err := sn.ListDir("meta/hooks")
++	c.Assert(err, IsNil)
++	c.Check(names, DeepEquals, []string{"foo-hook"})
++
++	names, err = sn.ListDir(".")
++	c.Assert(err, IsNil)
++	c.Check(names, DeepEquals, []string{
++		"data-hard", "data.bin", "dir with space", "empty",
++		"meta", "nested", "setuid-bin",
++	})
++
++	// filenames with spaces are returned as-is
++	names, err = sn.ListDir("dir with space")
++	c.Assert(err, IsNil)
++	c.Check(names, DeepEquals, []string{"a b"})
++}
++
++func (s *erofsTestSuite) TestListDirFile(c *C) {
++	sn := s.makeSnap(c, c.MkDir())
++
++	_, err := sn.ListDir("data.bin")
++	c.Assert(err, NotNil)
++	c.Check(os.IsNotExist(err), Equals, false)
++}
++
++func (s *erofsTestSuite) TestListDirErrNotExist(c *C) {
++	sn := s.makeSnap(c, c.MkDir())
++
++	_, err := sn.ListDir("meta/non-existent")
++	c.Check(errors.Is(err, os.ErrNotExist), Equals, true)
++}
++
++func (s *erofsTestSuite) TestRandomAccessFile(c *C) {
++	sn := s.makeSnap(c, c.MkDir())
++
++	r, err := sn.RandomAccessFile("meta/snap.yaml")
++	c.Assert(err, IsNil)
++	defer r.Close()
++
++	c.Check(r.Size(), Equals, int64(len("name: foo\nversion: 1\n")))
++
++	b := make([]byte, 4)
++	n, err := r.ReadAt(b, 4)
++	c.Assert(err, IsNil)
++	c.Check(n, Equals, 4)
++	c.Check(string(b), Equals, ": fo")
++}
++
++func (s *erofsTestSuite) TestRandomAccessFileErrNotExist(c *C) {
++	sn := s.makeSnap(c, c.MkDir())
++
++	_, err := sn.RandomAccessFile("meta/non-existent")
++	c.Check(errors.Is(err, os.ErrNotExist), Equals, true)
++}
++
++func (s *erofsTestSuite) TestWalk(c *C) {
++	sn := s.makeSnap(c, c.MkDir())
++
++	base := c.MkDir()
++	c.Assert(sn.Unpack("*", base), IsNil)
++
++	seen := make(map[string]os.FileMode)
++	err := sn.Walk(".", func(path string, info os.FileInfo, err error) error {
++		c.Assert(err, IsNil, Commentf(path))
++		c.Assert(info, NotNil, Commentf(path))
++
++		if path != "." {
++			// the name is the base name of the path in the snap
++			c.Check(info.Name(), Equals, filepath.Base(path), Commentf(path))
++		}
++		expected, err := os.Lstat(filepath.Join(base, path))
++		c.Assert(err, IsNil, Commentf(path))
++		c.Check(info.Mode().Perm(), Equals, expected.Mode().Perm(), Commentf(path))
++		c.Check(info.IsDir(), Equals, expected.IsDir(), Commentf(path))
++		if expected.Mode().IsRegular() {
++			c.Check(info.Size(), Equals, expected.Size(), Commentf(path))
++		}
++		seen[path] = info.Mode()
++		return nil
++	})
++	c.Assert(err, IsNil)
++
++	for _, p := range []string{
++		".", "meta", "meta/snap.yaml", "empty", "data.bin", "data-hard",
++		"nested", "nested/dir", "nested/dir/file.txt", "nested/link",
++		"dir with space", "dir with space/a b", "setuid-bin",
++	} {
++		_, ok := seen[p]
++		c.Check(ok, Equals, true, Commentf(p))
++	}
++}
++
++func (s *erofsTestSuite) TestWalkRelative(c *C) {
++	sn := s.makeSnap(c, c.MkDir())
++
++	var seen []string
++	err := sn.Walk("nested", func(path string, info os.FileInfo, err error) error {
++		c.Assert(err, IsNil)
++		seen = append(seen, path)
++		return nil
++	})
++	c.Assert(err, IsNil)
++	c.Check(seen, DeepEquals, []string{"nested", "nested/dir", "nested/dir/file.txt", "nested/link"})
++
++	// skipping a directory
++	seen = nil
++	err = sn.Walk("/", func(path string, info os.FileInfo, err error) error {
++		c.Assert(err, IsNil)
++		seen = append(seen, path)
++		if path == "nested" {
++			return filepath.SkipDir
++		}
++		return nil
++	})
++	c.Assert(err, IsNil)
++	c.Check(seen, Not(testutil.Contains), "nested/dir")
++}
++
++func (s *erofsTestSuite) TestUnpackGlob(c *C) {
++	sn := s.makeSnap(c, c.MkDir())
++
++	dst := c.MkDir()
++	c.Assert(sn.Unpack("data*", dst), IsNil)
++
++	c.Check(filepath.Join(dst, "data.bin"), testutil.FileEquals, "some data\n")
++	c.Check(filepath.Join(dst, "data-hard"), testutil.FileEquals, "some data\n")
++	c.Check(osutil.FileExists(filepath.Join(dst, "meta/snap.yaml")), Equals, false)
++}
++
++func (s *erofsTestSuite) TestUnpackDirectoryAndGlob(c *C) {
++	sn := s.makeSnap(c, c.MkDir())
++
++	dst := c.MkDir()
++	c.Assert(sn.Unpack("nested/*", dst), IsNil)
++
++	c.Check(osutil.FileExists(filepath.Join(dst, "nested/dir/file.txt")), Equals, true)
++	// the link is extracted as a symlink, so check it with Lstat
++	_, err := os.Lstat(filepath.Join(dst, "nested/link"))
++	c.Check(err, IsNil)
++	c.Check(osutil.FileExists(filepath.Join(dst, "meta")), Equals, false)
++}
++
++func (s *erofsTestSuite) TestUnpackNoMatch(c *C) {
++	sn := s.makeSnap(c, c.MkDir())
++
++	err := sn.Unpack("nope*", c.MkDir())
++	c.Assert(err, ErrorMatches, `cannot extract "nope\*".*: no matching files or directories`)
++}
++
++func (s *erofsTestSuite) TestInstall(c *C) {
++	sn := s.makeSnap(c, c.MkDir())
++
++	targetDir := c.MkDir()
++	targetPath := filepath.Join(targetDir, "target.snap")
++	mountDir := c.MkDir()
++
++	didNothing, err := sn.Install(targetPath, mountDir, nil)
++	c.Assert(err, IsNil)
++	c.Check(didNothing, Equals, false)
++
++	// on the same filesystem the snap is hard linked
++	st1, err := os.Stat(sn.Path())
++	c.Assert(err, IsNil)
++	st2, err := os.Stat(targetPath)
++	c.Assert(err, IsNil)
++	c.Check(os.SameFile(st1, st2), Equals, true)
++}
++
++func (s *erofsTestSuite) TestInstallNothingToDo(c *C) {
++	sn := s.makeSnap(c, c.MkDir())
++
++	didNothing, err := sn.Install(sn.Path(), c.MkDir(), nil)
++	c.Assert(err, IsNil)
++	c.Check(didNothing, Equals, true)
++}
++
++func (s *erofsTestSuite) TestBuildDate(c *C) {
++	sn := s.makeSnap(c, c.MkDir())
++
++	before := time.Now().Add(-time.Minute)
++	date := sn.BuildDate()
++	after := time.Now().Add(time.Minute)
++
++	c.Check(date.IsZero(), Equals, false)
++	c.Check(date.After(before), Equals, true)
++	c.Check(date.Before(after), Equals, true)
++}
++
++func (s *erofsTestSuite) TestBuildUsesExcludes(c *C) {
++	tree := makeSnapTree(c)
++	excl := filepath.Join(c.MkDir(), "excl")
++	err := os.WriteFile(excl, []byte("meta/hooks/*\n*.bin\n"), 0644)
++	c.Assert(err, IsNil)
++
++	sn := erofs.New(filepath.Join(c.MkDir(), "foo.snap"))
++	err = sn.Build(tree, &erofs.BuildOpts{SnapType: "app", ExcludeFiles: []string{excl}})
++	c.Assert(err, IsNil)
++	s.AddCleanup(sn.Close)
++
++	names, err := sn.ListDir("meta")
++	c.Assert(err, IsNil)
++	// excluding the content of a directory leaves the directory itself,
++	// exactly like mksquashfs -ef with the same pattern
++	c.Check(names, DeepEquals, []string{"hooks", "snap.yaml"})
++
++	names, err = sn.ListDir("meta/hooks")
++	c.Assert(err, IsNil)
++	c.Check(names, HasLen, 0)
++
++	// the excluded file is gone, its hard link is still there
++	_, err = sn.Lstat("data.bin")
++	c.Check(errors.Is(err, os.ErrNotExist), Equals, true)
++	_, err = sn.Lstat("data-hard")
++	c.Check(err, IsNil)
++}
++
++func (s *erofsTestSuite) TestBuildVariesArgsByType(c *C) {
++	argsFile := filepath.Join(c.MkDir(), "args")
++	mock := testutil.MockCommand(c, "mkfs.erofs", `#!/bin/sh
++printf '%s\n' "$@" > "$MOCK_MKFS_ARGS"
++prev=""
++out=""
++for a in "$@"; do out="$prev"; prev="$a"; done
++: > "$out"
++`)
++	defer mock.Restore()
++	os.Setenv("MOCK_MKFS_ARGS", argsFile)
++	defer os.Unsetenv("MOCK_MKFS_ARGS")
++
++	for _, t := range []struct {
++		snapType string
++		args     []string
++	}{
++		{"app", []string{"--all-root", "-x-1"}},
++		{"base", nil},
++	} {
++		err := os.Remove(argsFile)
++		c.Assert(err == nil || os.IsNotExist(err), Equals, true)
++		sn := erofs.New(filepath.Join(c.MkDir(), "foo.snap"))
++		err = sn.Build(c.MkDir(), &erofs.BuildOpts{SnapType: t.snapType})
++		c.Assert(err, IsNil)
++
++		content, err := os.ReadFile(argsFile)
++		c.Assert(err, IsNil)
++		args := strings.Split(strings.TrimSpace(string(content)), "\n")
++		c.Check(args[:3], DeepEquals, []string{
++			"-zzstd,level=15", "-C16384", "-Efragments,dedupe,ztailpacking",
++		})
++		c.Check(args[3], Matches, "-T[0-9]+")
++		c.Check(args[4], Equals, "--mkfs-time")
++		c.Check(args[5], Equals, "-U")
++		c.Check(args[6], Matches, "[0-9a-f-]{36}")
++		for _, a := range t.args {
++			c.Check(args, testutil.Contains, a, Commentf(t.snapType))
++		}
++		if t.snapType == "base" {
++			c.Check(args, Not(testutil.Contains), "--all-root")
++			c.Check(args, Not(testutil.Contains), "-x-1")
++		}
++	}
++}
++
++func (s *erofsTestSuite) TestBuildBadSource(c *C) {
++	sn := erofs.New(filepath.Join(c.MkDir(), "foo.snap"))
++	err := sn.Build("does-not-exist", nil)
++	c.Assert(err, ErrorMatches, ".*does-not-exist/: no such file or directory")
++}
++
++func (s *erofsTestSuite) TestBuildBelowMinimumSize(c *C) {
++	// the smallest possible image is padded to MinimumSnapSize
++	tree := c.MkDir()
++	err := os.WriteFile(filepath.Join(tree, "empty"), nil, 0644)
++	c.Assert(err, IsNil)
++
++	sn := erofs.New(filepath.Join(c.MkDir(), "foo.snap"))
++	c.Assert(sn.Build(tree, nil), IsNil)
++	s.AddCleanup(sn.Close)
++
++	size, err := sn.Size()
++	c.Assert(err, IsNil)
++	c.Check(size >= erofs.MinimumSnapSize, Equals, true)
++}
++
++// Cross-format tests: the same tree packed as EROFS and as squashfs must be
++// presented identically by both container backends.
++
++func (s *erofsTestSuite) TestCrossFormatWalk(c *C) {
++	dir := c.MkDir()
++	erofsSn := s.makeSnap(c, dir)
++	squashfsSn := s.makeSquashfsSnap(c, dir)
++
++	collect := func(container interface {
++		Walk(string, filepath.WalkFunc) error
++	}) map[string]string {
++		out := make(map[string]string)
++		err := container.Walk(".", func(path string, info os.FileInfo, err error) error {
++			c.Assert(err, IsNil)
++			out[path] = fmt.Sprintf("%v %v %d", info.Mode().Perm(), info.IsDir(), sizeOf(info))
++			return nil
++		})
++		c.Assert(err, IsNil)
++		return out
++	}
++
++	c.Check(collect(erofsSn), DeepEquals, collect(squashfsSn))
++}
++
++func sizeOf(fi os.FileInfo) int64 {
++	if fi.IsDir() {
++		return 0
++	}
++	return fi.Size()
++}
++
++func (s *erofsTestSuite) TestCrossFormatListDir(c *C) {
++	dir := c.MkDir()
++	erofsSn := s.makeSnap(c, dir)
++	squashfsSn := s.makeSquashfsSnap(c, dir)
++
++	// squashfs.ListDir(".") returns nothing, so the image root is not
++	// compared; names are compared sorted as the two tools do not
++	// guarantee an order.
++	for _, d := range []string{"meta", "meta/hooks", "nested", "dir with space"} {
++		names1, err := erofsSn.ListDir(d)
++		c.Assert(err, IsNil, Commentf(d))
++		names2, err := squashfsSn.ListDir(d)
++		c.Assert(err, IsNil, Commentf(d))
++		sort.Strings(names1)
++		sort.Strings(names2)
++		c.Check(names1, DeepEquals, names2, Commentf(d))
++	}
++}
++
++func (s *erofsTestSuite) TestCrossFormatLstat(c *C) {
++	dir := c.MkDir()
++	erofsSn := s.makeSnap(c, dir)
++	squashfsSn := s.makeSquashfsSnap(c, dir)
++
++	for _, p := range []string{
++		"meta", "meta/snap.yaml", "empty", "data.bin", "data-hard",
++		"nested/dir/file.txt", "nested/link", "dir with space", "dir with space/a b",
++		"setuid-bin",
++	} {
++		fi1, err := erofsSn.Lstat(p)
++		c.Assert(err, IsNil, Commentf(p))
++		fi2, err := squashfsSn.Lstat(p)
++		c.Assert(err, IsNil, Commentf(p))
++
++		c.Check(fi1.Name(), Equals, fi2.Name(), Commentf(p))
++		c.Check(fi1.Mode().Perm(), Equals, fi2.Mode().Perm(), Commentf(p))
++		c.Check(fi1.IsDir(), Equals, fi2.IsDir(), Commentf(p))
++		c.Check(fi1.Mode()&os.ModeSymlink, Equals, fi2.Mode()&os.ModeSymlink, Commentf(p))
++		if !fi1.IsDir() {
++			c.Check(fi1.Size(), Equals, fi2.Size(), Commentf(p))
++		}
++		c.Check(fi1.ModTime().UTC().Truncate(time.Minute), Equals,
++			fi2.ModTime().UTC().Truncate(time.Minute), Commentf(p))
++	}
++}
++
++func (s *erofsTestSuite) TestCrossFormatReadFile(c *C) {
++	dir := c.MkDir()
++	erofsSn := s.makeSnap(c, dir)
++	squashfsSn := s.makeSquashfsSnap(c, dir)
++
++	for _, p := range []string{"meta/snap.yaml", "empty", "data.bin", "dir with space/a b"} {
++		content1, err := erofsSn.ReadFile(p)
++		c.Assert(err, IsNil, Commentf(p))
++		content2, err := squashfsSn.ReadFile(p)
++		c.Assert(err, IsNil, Commentf(p))
++		c.Check(content1, DeepEquals, content2, Commentf(p))
++	}
++}
++
++func (s *erofsTestSuite) TestCrossFormatReadLink(c *C) {
++	dir := c.MkDir()
++	erofsSn := s.makeSnap(c, dir)
++	squashfsSn := s.makeSquashfsSnap(c, dir)
++
++	target1, err := erofsSn.ReadLink("nested/link")
++	c.Assert(err, IsNil)
++	target2, err := squashfsSn.ReadLink("nested/link")
++	c.Assert(err, IsNil)
++	c.Check(target1, Equals, target2)
++}
++
++func (s *erofsTestSuite) TestCrossFormatUnpack(c *C) {
++	dir := c.MkDir()
++	erofsSn := s.makeSnap(c, dir)
++	squashfsSn := s.makeSquashfsSnap(c, dir)
++
++	collect := func(dst string) map[string]string {
++		out := make(map[string]string)
++		err := filepath.Walk(dst, func(p string, fi os.FileInfo, err error) error {
++			c.Assert(err, IsNil)
++			rel, err := filepath.Rel(dst, p)
++			c.Assert(err, IsNil)
++			if fi.Mode().IsRegular() {
++				content, err := os.ReadFile(p)
++				c.Assert(err, IsNil)
++				out[rel] = fmt.Sprintf("%v %s", fi.Mode().Perm(), content)
++			} else {
++				out[rel] = fmt.Sprintf("%v %v", fi.Mode().Perm(), fi.Mode()&os.ModeSymlink)
++			}
++			return nil
++		})
++		c.Assert(err, IsNil)
++		return out
++	}
++
++	for _, pattern := range []string{"*", "meta/*", "data*"} {
++		dst1 := c.MkDir()
++		c.Assert(erofsSn.Unpack(pattern, dst1), IsNil, Commentf(pattern))
++		dst2 := c.MkDir()
++		c.Assert(squashfsSn.Unpack(pattern, dst2), IsNil, Commentf(pattern))
++		c.Check(collect(dst1), DeepEquals, collect(dst2), Commentf(pattern))
++	}
++}
+diff --git a/snap/snapfile/snapfile_test.go b/snap/snapfile/snapfile_test.go
+index c6f9e99369..6b52bce8cb 100644
+--- a/snap/snapfile/snapfile_test.go
++++ b/snap/snapfile/snapfile_test.go
+@@ -20,7 +20,9 @@
+ package snapfile_test
+ 
+ import (
++	"fmt"
+ 	"os"
++	"os/exec"
+ 	"path/filepath"
+ 	"testing"
+ 
+@@ -29,6 +31,7 @@ import (
+ 	"github.com/snapcore/snapd/dirs"
+ 	"github.com/snapcore/snapd/osutil"
+ 	"github.com/snapcore/snapd/snap"
++	"github.com/snapcore/snapd/snap/erofs"
+ 	"github.com/snapcore/snapd/snap/snapfile"
+ 	"github.com/snapcore/snapd/snap/squashfs"
+ 	"github.com/snapcore/snapd/testutil"
+@@ -165,3 +168,68 @@ func (s *snapFileTestSuite) TestNotSnapErrorInvalidDir(c *C) {
+ 	c.Assert(err, FitsTypeOf, snap.NotSnapError{})
+ 	c.Check(err, ErrorMatches, `cannot process snap or snapdir: directory ".*" is invalid`)
+ }
++
++// TestOpenErofs checks that snapfile.Open picks the EROFS backend for an EROFS
++// image, while a squashfs image keeps using the squashfs backend.
++func (s *snapFileTestSuite) TestOpenErofs(c *C) {
++	for _, tool := range []string{"mkfs.erofs", "dump.erofs", "fsck.erofs"} {
++		if _, err := exec.LookPath(tool); err != nil {
++			c.Skip(fmt.Sprintf("%s not available", tool))
++		}
++	}
++
++	tmp := c.MkDir()
++	err := os.MkdirAll(filepath.Join(tmp, "meta"), 0755)
++	c.Assert(err, IsNil)
++	err = os.WriteFile(filepath.Join(tmp, "meta", "snap.yaml"), []byte("name: foo"), 0644)
++	c.Assert(err, IsNil)
++
++	snFilename := filepath.Join(c.MkDir(), "foo.snap")
++	buildSn := erofs.New(snFilename)
++	err = buildSn.Build(tmp, &erofs.BuildOpts{SnapType: "app"})
++	c.Assert(err, IsNil)
++	defer buildSn.Close()
++
++	sn, err := snapfile.Open(snFilename)
++	c.Assert(err, IsNil)
++	c.Check(sn, FitsTypeOf, erofs.New(snFilename))
++
++	targetPath := filepath.Join(c.MkDir(), "target.snap")
++	didNothing, err := sn.Install(targetPath, c.MkDir(), nil)
++	c.Assert(err, IsNil)
++	c.Check(didNothing, Equals, false)
++	c.Check(osutil.FileExists(targetPath), Equals, true)
++
++	r, err := sn.RandomAccessFile("meta/snap.yaml")
++	c.Assert(err, IsNil)
++	defer r.Close()
++
++	b := make([]byte, 5)
++	n, err := r.ReadAt(b, 4)
++	c.Assert(err, IsNil)
++	c.Assert(n, Equals, 5)
++	c.Check(string(b), Equals, ": foo")
++}
++
++// TestOpenSquashfsIsNotErofs checks that a squashfs image is still handled by
++// the squashfs backend now that EROFS is registered as well.
++func (s *snapFileTestSuite) TestOpenSquashfsIsNotErofs(c *C) {
++	if _, err := exec.LookPath("mksquashfs"); err != nil {
++		c.Skip("mksquashfs not available")
++	}
++
++	tmp := c.MkDir()
++	err := os.MkdirAll(filepath.Join(tmp, "meta"), 0755)
++	c.Assert(err, IsNil)
++	err = os.WriteFile(filepath.Join(tmp, "meta", "snap.yaml"), []byte("name: foo"), 0644)
++	c.Assert(err, IsNil)
++
++	snFilename := filepath.Join(c.MkDir(), "foo.snap")
++	err = squashfs.New(snFilename).Build(tmp, &squashfs.BuildOpts{SnapType: "app"})
++	c.Assert(err, IsNil)
++
++	sn, err := snapfile.Open(snFilename)
++	c.Assert(err, IsNil)
++	c.Check(sn, FitsTypeOf, squashfs.New(snFilename))
++	c.Check(erofs.FileHasErofsHeader(snFilename), Equals, false)
++}

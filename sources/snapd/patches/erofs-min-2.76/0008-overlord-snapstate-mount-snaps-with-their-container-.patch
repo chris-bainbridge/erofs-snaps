@@ -1,0 +1,115 @@
+From ab654ac506b6445b32ad14f78556a83e036ababd Mon Sep 17 00:00:00 2001
+From: Chris Bainbridge <chris.bainbridge@canonical.com>
+Date: Sun, 29 Nov 2026 16:13:56 +0000
+Subject: [PATCH 08/27] overlord/snapstate: mount snaps with their container
+ type
+
+The mount unit created when a snap is installed, and the ones rewritten
+after seeding, declared Type=squashfs unconditionally. Detect the
+container format of the snap blob with snapfile.MountFsType instead, so
+that squashfs snaps keep Type=squashfs and EROFS snaps get Type=erofs.
+
+In the post-seed rewrite the blob may not be readable from snapd's point
+of view, so fall back to squashfs (the only type that existed before
+EROFS support) rather than failing to seed.
+
+(cherry picked from commit bf1ee58efeede951651b880890a0adb29cd405ca)
+---
+ overlord/snapstate/backend/mountunit.go | 16 ++++++++++++----
+ overlord/snapstate/snapmgr.go           | 18 +++++++++++++++---
+ 2 files changed, 27 insertions(+), 7 deletions(-)
+
+diff --git a/overlord/snapstate/backend/mountunit.go b/overlord/snapstate/backend/mountunit.go
+index b21b611ca4..612a2c2323 100644
+--- a/overlord/snapstate/backend/mountunit.go
++++ b/overlord/snapstate/backend/mountunit.go
+@@ -23,6 +23,7 @@ import (
+ 	"github.com/snapcore/snapd/dirs"
+ 	"github.com/snapcore/snapd/progress"
+ 	"github.com/snapcore/snapd/snap"
++	"github.com/snapcore/snapd/snap/snapfile"
+ 	"github.com/snapcore/snapd/systemd"
+ )
+ 
+@@ -37,22 +38,29 @@ type MountUnitFlags struct {
+ }
+ 
+ func addMountUnit(c snap.ContainerPlaceInfo, sysd systemd.Systemd, mountFlags MountUnitFlags) error {
+-	squashfsPath := dirs.StripRootDir(c.MountFile())
++	containerPath := dirs.StripRootDir(c.MountFile())
+ 	whereDir := dirs.StripRootDir(c.MountDir())
+ 
++	// the mount unit must declare the type of the container being
++	// installed (squashfs or erofs)
++	fstype, err := snapfile.MountFsType(c.MountFile())
++	if err != nil {
++		return err
++	}
++
+ 	mountOptions := &systemd.MountUnitOptions{
+ 		Lifetime:                 systemd.Persistent,
+ 		Description:              c.MountDescription(),
+-		What:                     squashfsPath,
++		What:                     containerPath,
+ 		Where:                    whereDir,
+ 		PreventRestartIfModified: mountFlags.PreventRestartIfModified,
+ 	}
+ 
+-	if err := sysd.ConfigureMountUnitOptions(mountOptions, "squashfs", mountFlags.StartBeforeDriversLoad); err != nil {
++	if err := sysd.ConfigureMountUnitOptions(mountOptions, fstype, mountFlags.StartBeforeDriversLoad); err != nil {
+ 		return err
+ 	}
+ 
+-	_, err := sysd.EnsureMountUnitFile(mountOptions)
++	_, err = sysd.EnsureMountUnitFile(mountOptions)
+ 	return err
+ }
+ 
+diff --git a/overlord/snapstate/snapmgr.go b/overlord/snapstate/snapmgr.go
+index 99c8b14238..39ec918fdc 100644
+--- a/overlord/snapstate/snapmgr.go
++++ b/overlord/snapstate/snapmgr.go
+@@ -46,6 +46,7 @@ import (
+ 	"github.com/snapcore/snapd/snap/channel"
+ 	"github.com/snapcore/snapd/snap/naming"
+ 	"github.com/snapcore/snapd/snap/snapdir"
++	"github.com/snapcore/snapd/snap/snapfile"
+ 	"github.com/snapcore/snapd/snapdenv"
+ 	"github.com/snapcore/snapd/snapdtool"
+ 	"github.com/snapcore/snapd/store"
+@@ -1512,8 +1513,19 @@ func (m *SnapManager) ensureMountsUpdated() error {
+ 			if err != nil && !errors.Is(err, state.ErrNoState) {
+ 				return err
+ 			}
+-			squashfsPath := dirs.StripRootDir(info.MountFile())
++			containerPath := dirs.StripRootDir(info.MountFile())
+ 			whereDir := dirs.StripRootDir(info.MountDir())
++
++			// the container format (squashfs or erofs) determines
++			// the type of the mount unit
++			fstype, err := snapfile.MountFsType(info.MountFile())
++			if err != nil {
++				// The container may not be readable from here. Fall
++				// back to the type used before EROFS support, as a
++				// mount of an unreadable snap cannot work anyway.
++				logger.Debugf("cannot determine container format of %q, assuming squashfs: %v", info.MountFile(), err)
++				fstype = "squashfs"
++			}
+ 			// Ensure mount files, but do not restart mount units
+ 			// of snap files if the units are modified as services
+ 			// in the snap have a Requires= on them. Otherwise the
+@@ -1538,12 +1550,12 @@ func (m *SnapManager) ensureMountsUpdated() error {
+ 			mountOptions := &systemd.MountUnitOptions{
+ 				Lifetime:                 systemd.Persistent,
+ 				Description:              info.MountDescription(),
+-				What:                     squashfsPath,
++				What:                     containerPath,
+ 				Where:                    whereDir,
+ 				PreventRestartIfModified: true,
+ 			}
+ 
+-			if err := sysd.ConfigureMountUnitOptions(mountOptions, "squashfs", startBeforeDriversLoad); err != nil {
++			if err := sysd.ConfigureMountUnitOptions(mountOptions, fstype, startBeforeDriversLoad); err != nil {
+ 				return err
+ 			}
+ 

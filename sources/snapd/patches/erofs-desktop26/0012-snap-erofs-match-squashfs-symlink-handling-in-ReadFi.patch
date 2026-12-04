@@ -1,0 +1,120 @@
+From 9765169c1a174770c9ea65882c478782a6b9c8a6 Mon Sep 17 00:00:00 2001
+From: Chris Bainbridge <chris.bainbridge@canonical.com>
+Date: Sun, 29 Nov 2026 16:14:49 +0000
+Subject: [PATCH 12/25] snap/erofs: match squashfs symlink handling in ReadFile
+
+ReadFile refused anything that was not a regular file, while the squashfs
+implementation extracts the path and reads it from the host. That makes a
+symlink follow its target: a relative target that was not extracted fails
+with ENOENT and an absolute target is resolved outside the snap.
+
+Reproduce that behaviour for non-regular inodes by extracting them before
+reading, so both container formats behave identically, and cover it with a
+cross-format test. The absolute-symlink case is a pre-existing squashfs
+bug that is kept for compatibility.
+
+(cherry picked from commit dce323fce6abeb12f65239d7ae9e94adb569b2e1)
+(cherry picked from commit ee1f09d9b8b97d8644ebb2efbe26b1985c07f56e)
+(cherry picked from commit 59efc06e7f546744018bc549f7512d6c026f1968)
+---
+ snap/erofs/erofs.go      | 22 +++++++++++++------
+ snap/erofs/erofs_test.go | 46 ++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 62 insertions(+), 6 deletions(-)
+
+diff --git a/snap/erofs/erofs.go b/snap/erofs/erofs.go
+index 533951222c..520c1d593a 100644
+--- a/snap/erofs/erofs.go
++++ b/snap/erofs/erofs.go
+@@ -267,22 +267,32 @@ func (s *Snap) catFile(p string) ([]byte, error) {
+ 
+ // ReadFile returns the content of a single file inside an EROFS snap.
+ //
+-// Only regular files are accepted; unlike the squashfs implementation a
+-// symlink is not followed.
++// Regular files are read directly from the image. Other inodes are extracted
++// and read from the extracted path, which reproduces the observable behaviour
++// of the squashfs implementation (unsquashfs extraction followed by
++// os.ReadFile): a symlink is followed on the host, so a relative link to a
++// path that was not extracted fails with ENOENT, while an absolute link is
++// resolved outside the snap.
+ func (s *Snap) ReadFile(filePath string) ([]byte, error) {
+ 	_, typ, err := s.inodeInfo(filePath)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	if typ != typeRegular {
+-		return nil, &os.PathError{Op: "read", Path: filePath, Err: syscall.EISDIR}
++	if typ == typeRegular {
++		return s.catFile(filePath)
+ 	}
+ 
+-	content, err := s.catFile(filePath)
++	tmpDir, err := os.MkdirTemp("", "erofs-read")
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	return content, nil
++	defer os.RemoveAll(tmpDir)
++
++	target := filepath.Join(tmpDir, "file")
++	if err := s.extractOne(filePath, target); err != nil {
++		return nil, err
++	}
++	return os.ReadFile(target)
+ }
+ 
+ // ReadLink returns the destination of the named symbolic link.
+diff --git a/snap/erofs/erofs_test.go b/snap/erofs/erofs_test.go
+index dbb6ab4da3..b320b89a20 100644
+--- a/snap/erofs/erofs_test.go
++++ b/snap/erofs/erofs_test.go
+@@ -704,3 +704,49 @@ func (s *erofsTestSuite) TestCrossFormatUnpack(c *C) {
+ 		c.Check(collect(dst1), DeepEquals, collect(dst2), Commentf(pattern))
+ 	}
+ }
++
++// TestCrossFormatReadFileSymlinks checks that ReadFile treats symlinks like
++// the squashfs implementation does: unsquashfs extracts only the requested
++// path, so a relative target that was not extracted cannot be read, while an
++// absolute target is resolved on the host (a bug, but the behaviour must be
++// the same for both formats).
++func (s *erofsTestSuite) TestCrossFormatReadFileSymlinks(c *C) {
++	if _, err := exec.LookPath("mksquashfs"); err != nil {
++		c.Skip("mksquashfs not available")
++	}
++
++	tree := c.MkDir()
++	c.Assert(os.MkdirAll(filepath.Join(tree, "nested"), 0755), IsNil)
++	c.Assert(os.WriteFile(filepath.Join(tree, "real"), []byte("real content\n"), 0644), IsNil)
++	c.Assert(os.WriteFile(filepath.Join(tree, "nested", "target"), []byte("nested content\n"), 0644), IsNil)
++	c.Assert(os.Symlink("real", filepath.Join(tree, "same-dir")), IsNil)
++	c.Assert(os.Symlink("nested/target", filepath.Join(tree, "inside")), IsNil)
++	c.Assert(os.Symlink("does-not-exist", filepath.Join(tree, "dangling")), IsNil)
++	outside := filepath.Join(c.MkDir(), "outside")
++	c.Assert(os.WriteFile(outside, []byte("outside content\n"), 0644), IsNil)
++	c.Assert(os.Symlink(outside, filepath.Join(tree, "absolute")), IsNil)
++
++	dir := c.MkDir()
++	erofsSn := erofs.New(filepath.Join(dir, "foo.erofs"))
++	c.Assert(erofsSn.Build(tree, &erofs.BuildOpts{SnapType: "app"}), IsNil)
++	defer erofsSn.Close()
++	squashfsSn := squashfs.New(filepath.Join(dir, "foo.squashfs"))
++	c.Assert(squashfsSn.Build(tree, &squashfs.BuildOpts{SnapType: "app"}), IsNil)
++
++	// relative targets are not extracted next to the link, so both
++	// implementations fail with a not-exist error
++	for _, p := range []string{"same-dir", "inside", "dangling"} {
++		_, err := erofsSn.ReadFile(p)
++		c.Check(os.IsNotExist(err), Equals, true, Commentf("%s: %v", p, err))
++		_, err = squashfsSn.ReadFile(p)
++		c.Check(os.IsNotExist(err), Equals, true, Commentf("%s: %v", p, err))
++	}
++
++	// an absolute target is followed outside of the snap, for both formats
++	content, err := erofsSn.ReadFile("absolute")
++	c.Assert(err, IsNil)
++	c.Check(string(content), Equals, "outside content\n")
++	content, err = squashfsSn.ReadFile("absolute")
++	c.Assert(err, IsNil)
++	c.Check(string(content), Equals, "outside content\n")
++}

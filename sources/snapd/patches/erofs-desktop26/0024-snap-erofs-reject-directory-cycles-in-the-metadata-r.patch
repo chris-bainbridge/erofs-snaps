@@ -1,0 +1,282 @@
+From ed83142b31f55539a3721d0aa01ca26979f67978 Mon Sep 17 00:00:00 2001
+From: Chris Bainbridge <chris.bainbridge@canonical.com>
+Date: Sun, 29 Nov 2026 20:06:41 +0000
+Subject: [PATCH 24/25] snap/erofs: reject directory cycles in the metadata
+ reader
+
+Walk() bounded recursion depth but had no cycle detection or node
+budget, so an image whose directory entry points back to an ancestor
+directory made Walk produce exponentially many paths and never
+terminate; a crafted snap opened with --dangerous could hang snapd.
+
+EROFS directories cannot be hardlinked, so a valid image has a
+directory tree: track the directory inodes visited during a walk and
+reject a directory nid that is reached twice, which catches both
+ancestor cycles and a directory linked from two parents. Also bound
+the total number of inodes a walk may visit. That budget is derived
+from the image size (a valid image cannot hold more dirent records
+than size/direntSize, which stays sound with hardlinked regular
+files, unlike an inode-count bound) and capped at 16M.
+
+Tests craft both shapes by patching a dirent nid at an offset that
+the reader itself computes, and check that Walk errors out within one
+second.
+
+(cherry picked from commit b50b1fa436ef9d5be31f1dfe94882938a78f5c49)
+(cherry picked from commit 5ed1177b5ec04cbd5bbb112f9220acadf2acdde3)
+(cherry picked from commit 008948f7c027a36ec5b859e6bcbbff161acf969a)
+---
+ snap/erofs/internal/erofsmeta/erofsmeta.go    |  66 ++++++++-
+ .../internal/erofsmeta/erofsmeta_test.go      | 132 ++++++++++++++++++
+ 2 files changed, 191 insertions(+), 7 deletions(-)
+
+diff --git a/snap/erofs/internal/erofsmeta/erofsmeta.go b/snap/erofs/internal/erofsmeta/erofsmeta.go
+index 34a257664b..c88a616489 100644
+--- a/snap/erofs/internal/erofsmeta/erofsmeta.go
++++ b/snap/erofs/internal/erofsmeta/erofsmeta.go
+@@ -36,7 +36,9 @@
+ //
+ // Every offset and length read from the image is validated against the image
+ // size so that a malformed or malicious image cannot cause out-of-bounds
+-// reads, panics or unbounded allocations.
++// reads, panics or unbounded allocations. Walk likewise rejects directory
++// graphs that are not trees (cycles and duplicated directory inodes) and
++// bounds the number of inodes it visits.
+ package erofsmeta
+ 
+ import (
+@@ -87,9 +89,16 @@ const (
+ 	// tooling that stores longer targets.
+ 	maxSymlinkSize = 64 * 1024
+ 
+-	// maxDepth bounds directory recursion so that a cyclic directory
+-	// graph in a corrupt image cannot recurse forever.
++	// maxDepth bounds directory recursion so that a very deep directory
++	// chain in a corrupt image cannot exhaust the stack. Cycles are
++	// caught separately and earlier, by the walk visited set.
+ 	maxDepth = 4096
++
++	// maxWalkNodes is the largest number of inodes a single Walk may
++	// visit. A walk of a valid image is bounded by the number of dirent
++	// records the image can hold; this cap only keeps that budget sane
++	// for very large images.
++	maxWalkNodes = 16 << 20
+ )
+ 
+ // Data layout values of an inode (i_format bits 1-3).
+@@ -648,13 +657,49 @@ func (im *File) Walk(root string, walkFn func(p string, in *Inode, err error) er
+ 	if err != nil {
+ 		return walkFn(name, nil, err)
+ 	}
+-	return im.walk(name, in, 0, walkFn)
++	st := newWalkState(im)
++	if in.IsDir() {
++		st.dirs[in.NID] = struct{}{}
++	}
++	return im.walk(st, name, in, 0, walkFn)
++}
++
++// walkState is the state of a single Walk call.
++//
++// EROFS directories cannot be hardlinked, so a valid image has a directory
++// tree: every directory inode is reachable through exactly one path. dirs
++// records the directory nids already visited, which turns both an ancestor
++// cycle and a directory linked from two parents into an error instead of
++// exponential (or infinite) work.
++//
++// nodes counts every inode reported to walkFn and budget bounds it. The
++// budget is derived from the image size rather than from the number of inode
++// slots in the metadata area: hardlinked regular files can legitimately be
++// reachable under many names, but every directory entry needs at least
++// direntSize bytes of dirent record inside the image, so a valid image cannot
++// have more entries than size/direntSize.
++type walkState struct {
++	dirs   map[uint64]struct{}
++	nodes  uint64
++	budget uint64
++}
++
++func newWalkState(im *File) *walkState {
++	budget := uint64(im.size)/direntSize + 1
++	if budget > maxWalkNodes {
++		budget = maxWalkNodes
++	}
++	return &walkState{dirs: make(map[uint64]struct{}), budget: budget}
+ }
+ 
+-func (im *File) walk(p string, in *Inode, depth int, walkFn func(string, *Inode, error) error) error {
++func (im *File) walk(st *walkState, p string, in *Inode, depth int, walkFn func(string, *Inode, error) error) error {
+ 	if depth > maxDepth {
+ 		return walkFn(p, nil, fmt.Errorf("directory tree too deep at %q", p))
+ 	}
++	st.nodes++
++	if st.nodes > st.budget {
++		return walkFn(p, nil, fmt.Errorf("corrupt EROFS image: walk visited more than %d inodes", st.budget))
++	}
+ 	if err := walkFn(p, in, nil); err != nil {
+ 		if err == filepath.SkipDir && in.IsDir() {
+ 			return nil
+@@ -669,11 +714,18 @@ func (im *File) walk(p string, in *Inode, depth int, walkFn func(string, *Inode,
+ 		return walkFn(p, nil, err)
+ 	}
+ 	for _, e := range entries {
++		cp := path.Join(p, e.Name)
++		if _, ok := st.dirs[e.NID]; ok {
++			return walkFn(cp, nil, fmt.Errorf("corrupt EROFS image: directory cycle at %q: directory nid %d is reachable twice", cp, e.NID))
++		}
+ 		child, err := im.Inode(e.NID)
+ 		if err != nil {
+-			return walkFn(path.Join(p, e.Name), nil, err)
++			return walkFn(cp, nil, err)
++		}
++		if child.IsDir() {
++			st.dirs[child.NID] = struct{}{}
+ 		}
+-		if err := im.walk(path.Join(p, e.Name), child, depth+1, walkFn); err != nil {
++		if err := im.walk(st, cp, child, depth+1, walkFn); err != nil {
+ 			return err
+ 		}
+ 	}
+diff --git a/snap/erofs/internal/erofsmeta/erofsmeta_test.go b/snap/erofs/internal/erofsmeta/erofsmeta_test.go
+index ebd3be8d88..e5e176445d 100644
+--- a/snap/erofs/internal/erofsmeta/erofsmeta_test.go
++++ b/snap/erofs/internal/erofsmeta/erofsmeta_test.go
+@@ -507,6 +507,138 @@ func (s *erofsmetaTestSuite) TestWalkRelative(c *C) {
+ 	c.Check(seen, DeepEquals, []string{"nested", "nested/deep", "nested/deep/x", "nested/link"})
+ }
+ 
++// dataOffset returns the absolute image offset of byte off of the inode data.
++func dataOffset(im *File, in *Inode, off int64) int64 {
++	if off < in.plainBytes {
++		return int64(in.startBlk)<<im.blkBits + off
++	}
++	return in.inlineOff + (off - in.plainBytes)
++}
++
++// direntNIDOffset returns the absolute image offset of the nid field of the
++// entry named name in the directory dir. The location is computed from what
++// the reader itself reads, so tests do not depend on offsets printed by
++// mkfs.erofs.
++func direntNIDOffset(c *C, im *File, dir *Inode, name string) int64 {
++	c.Assert(dir.IsDir(), Equals, true)
++	buf := make([]byte, im.BlockSize())
++	for off := int64(0); off < dir.Size; off += im.BlockSize() {
++		n := minInt64(im.BlockSize(), dir.Size-off)
++		c.Assert(im.readData(dir, buf[:n], off), IsNil)
++		nameOff := int(le16(buf[8:]))
++		c.Assert(nameOff >= direntSize && nameOff <= int(n), Equals, true)
++		count := nameOff / direntSize
++		for i := 0; i < count; i++ {
++			start := int(le16(buf[i*direntSize+8:]))
++			end := int(n)
++			if i+1 < count {
++				end = int(le16(buf[(i+1)*direntSize+8:]))
++			}
++			if string(trimTrailingNUL(buf[start:end])) == name {
++				return dataOffset(im, dir, off+int64(i*direntSize))
++			}
++		}
++	}
++	c.Fatalf("entry %q not found in directory nid %d", name, dir.NID)
++	return 0
++}
++
++// walkWithTimeout walks the image root in the background and fails the test
++// unless Walk returns within d.
++func walkWithTimeout(c *C, im *File, d time.Duration) error {
++	done := make(chan error, 1)
++	go func() {
++		done <- im.Walk(".", func(p string, in *Inode, err error) error {
++			return err
++		})
++	}()
++	select {
++	case err := <-done:
++		return err
++	case <-time.After(d):
++		c.Fatalf("Walk did not return within %s", d)
++		return nil
++	}
++}
++
++func (s *erofsmetaTestSuite) TestWalkDirectoryCycle(c *C) {
++	tree := makeTree(c)
++	img := makeImage(c, tree)
++
++	im, err := Open(img)
++	c.Assert(err, IsNil)
++	nested, err := im.Lookup("nested")
++	c.Assert(err, IsNil)
++	off := direntNIDOffset(c, im, nested, "deep")
++	im.Close()
++
++	// make nested/deep point back to nested
++	patched := patchImage(c, img, func(b []byte) {
++		binary.LittleEndian.PutUint64(b[off:], nested.NID)
++	})
++	im2, err := Open(patched)
++	c.Assert(err, IsNil)
++	defer im2.Close()
++
++	start := time.Now()
++	err = walkWithTimeout(c, im2, time.Second)
++	c.Check(err, ErrorMatches, `.*corrupt EROFS image: directory cycle at "nested/deep".*`)
++	c.Check(time.Since(start) < time.Second, Equals, true)
++}
++
++func (s *erofsmetaTestSuite) TestWalkDirectoryLinkedFromTwoParents(c *C) {
++	tree := makeTree(c)
++	img := makeImage(c, tree)
++
++	im, err := Open(img)
++	c.Assert(err, IsNil)
++	root, err := im.Root()
++	c.Assert(err, IsNil)
++	nested, err := im.Lookup("nested")
++	c.Assert(err, IsNil)
++	deep, err := im.Lookup("nested/deep")
++	c.Assert(err, IsNil)
++	off := direntNIDOffset(c, im, root, "empty")
++	im.Close()
++
++	// dirs are not hardlinkable in EROFS, so root/empty must not point at
++	// the directory nested/deep either
++	patched := patchImage(c, img, func(b []byte) {
++		binary.LittleEndian.PutUint64(b[off:], deep.NID)
++	})
++	im2, err := Open(patched)
++	c.Assert(err, IsNil)
++	defer im2.Close()
++
++	start := time.Now()
++	err = walkWithTimeout(c, im2, time.Second)
++	c.Check(err, ErrorMatches, ".*corrupt EROFS image: directory cycle at .*directory nid .*is reachable twice.*",
++		Commentf("nested nid %d deep nid %d", nested.NID, deep.NID))
++	c.Check(time.Since(start) < time.Second, Equals, true)
++}
++
++func (s *erofsmetaTestSuite) TestWalkNodeBudget(c *C) {
++	tree := makeTree(c)
++	img := makeImage(c, tree)
++
++	im, err := Open(img)
++	c.Assert(err, IsNil)
++	defer im.Close()
++	root, err := im.Root()
++	c.Assert(err, IsNil)
++
++	st := newWalkState(im)
++	// the budget of a valid image is derived from its size
++	c.Check(st.budget, Equals, uint64(im.size)/direntSize+1)
++
++	// force a budget smaller than the tree and check the walk stops
++	st.budget = 2
++	err = im.walk(st, ".", root, 0, func(p string, in *Inode, err error) error {
++		return err
++	})
++	c.Check(err, ErrorMatches, ".*corrupt EROFS image: walk visited more than 2 inodes.*")
++}
++
+ // FuzzParseDirBlock checks that directory blocks from a corrupted image cannot
+ // make the parser panic.
+ func FuzzParseDirBlock(f *testing.F) {

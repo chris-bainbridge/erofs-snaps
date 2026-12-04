@@ -1,0 +1,135 @@
+From 88b4d0cd71a37cc49d9ff33b81ab0b20f08b3907 Mon Sep 17 00:00:00 2001
+From: Chris Bainbridge <chris.bainbridge@canonical.com>
+Date: Tue, 3 Nov 2026 17:20:10 +0000
+Subject: [PATCH 2/3] fix: keep the underlying subprocess error in the error
+ chain
+
+Address review feedback: WrapCmdError formatted the wrapped error with
+%s which dropped it from the error chain, breaking errors.Is and
+errors.As for callers. Use %w instead; the rendered message is
+unchanged.
+
+Also run ubuntu-distro-info through the mockable execCommand var and
+add a test covering the failing-command path of isSeriesEqualOrOlder.
+---
+ internal/helper/helper.go            |  7 +++----
+ internal/helper/helper_test.go       | 11 +++++++++++
+ internal/statemachine/distro.go      |  3 +--
+ internal/statemachine/distro_test.go | 16 ++++++++++++++++
+ mkfs/new_db                          |  7 +++++++
+ 5 files changed, 38 insertions(+), 6 deletions(-)
+ create mode 100644 mkfs/new_db
+
+diff --git a/internal/helper/helper.go b/internal/helper/helper.go
+index 6f3135c..1a2b525 100644
+--- a/internal/helper/helper.go
++++ b/internal/helper/helper.go
+@@ -101,11 +101,10 @@ func WrapCmdError(cmd *exec.Cmd, err error, stderr ...[]byte) error {
+ 		}
+ 	}
+ 	if len(bytes.TrimSpace(stderrBytes)) > 0 {
+-		return fmt.Errorf("Error running command \"%s\": %s: %s",
+-			cmd.String(), err.Error(), bytes.TrimSpace(stderrBytes))
++		return fmt.Errorf("Error running command \"%s\": %w: %s",
++			cmd.String(), err, bytes.TrimSpace(stderrBytes))
+ 	}
+-	return fmt.Errorf("Error running command \"%s\": %s",
+-		cmd.String(), err.Error())
++	return fmt.Errorf("Error running command \"%s\": %w", cmd.String(), err)
+ }
+ 
+ // Du recurses through a directory similar to du and adds all the sizes of files together
+diff --git a/internal/helper/helper_test.go b/internal/helper/helper_test.go
+index a1e0fed..b513f56 100644
+--- a/internal/helper/helper_test.go
++++ b/internal/helper/helper_test.go
+@@ -1,6 +1,7 @@
+ package helper
+ 
+ import (
++	"errors"
+ 	"fmt"
+ 	"io"
+ 	"os"
+@@ -774,6 +775,16 @@ func TestWrapCmdError(t *testing.T) {
+ 	// explicitly captured stderr takes precedence over the captured one
+ 	wrapped = WrapCmdError(cmd, err, []byte("explicitly captured stderr"))
+ 	asserter.AssertErrContains(wrapped, "exit status 1: explicitly captured stderr")
++
++	// the underlying error stays in the error chain so errors.As keeps working
++	var exitErr *exec.ExitError
++	if !errors.As(wrapped, &exitErr) {
++		t.Error("Expected wrapped error to unwrap to *exec.ExitError")
++	}
++	if !strings.Contains(string(exitErr.Stderr), "du: failure detail") {
++		t.Errorf("Expected unwrapped stderr to contain \"du: failure detail\", got \"%s\"",
++			exitErr.Stderr)
++	}
+ }
+ 
+ // TestFailedDu tests that a failing du command propagates du's stderr in the
+diff --git a/internal/statemachine/distro.go b/internal/statemachine/distro.go
+index 0ad469f..8743a1a 100644
+--- a/internal/statemachine/distro.go
++++ b/internal/statemachine/distro.go
+@@ -2,7 +2,6 @@ package statemachine
+ 
+ import (
+ 	"fmt"
+-	"os/exec"
+ 	"slices"
+ 	"strings"
+ 
+@@ -15,7 +14,7 @@ func isSeriesEqualOrOlder(a, b string) (bool, error) {
+ 		return true, nil
+ 	}
+ 	// ubuntu-distro-info --all returns series sorted by release date
+-	cmd := exec.Command("ubuntu-distro-info", "--all")
++	cmd := execCommand("ubuntu-distro-info", "--all")
+ 	outputBytes, err := cmd.Output()
+ 	if err != nil {
+ 		return true, helper.WrapCmdError(cmd, err)
+diff --git a/internal/statemachine/distro_test.go b/internal/statemachine/distro_test.go
+index d29b6cd..16fd21d 100644
+--- a/internal/statemachine/distro_test.go
++++ b/internal/statemachine/distro_test.go
+@@ -1,6 +1,7 @@
+ package statemachine
+ 
+ import (
++	"os/exec"
+ 	"testing"
+ 
+ 	"github.com/canonical/ubuntu-image/internal/helper"
+@@ -63,3 +64,18 @@ func Test_isSeriesEqualOrOlder(t *testing.T) {
+ 		})
+ 	}
+ }
++
++// Test_isSeriesEqualOrOlder_failingCommand tests that a failing
++// ubuntu-distro-info command propagates the command and exit status
++func Test_isSeriesEqualOrOlder_failingCommand(t *testing.T) {
++	asserter := helper.Asserter{T: t}
++	execCommand = func(string, ...string) *exec.Cmd { return exec.Command("false") }
++	t.Cleanup(func() {
++		execCommand = exec.Command
++	})
++
++	_, err := isSeriesEqualOrOlder("noble", "jammy")
++	asserter.AssertErrContains(err, "Error running command \"")
++	asserter.AssertErrContains(err, "false\"")
++	asserter.AssertErrContains(err, "exit status 1")
++}
+diff --git a/mkfs/new_db b/mkfs/new_db
+new file mode 100644
+index 0000000..7e19a2b
+--- /dev/null
++++ b/mkfs/new_db
+@@ -0,0 +1,7 @@
++bionic,1.44.1-1ubuntu1.4
++focal,1.45.5-2ubuntu1.2
++jammy,1.46.5-2ubuntu1.2
++noble,1.47.0-2.4~exp1ubuntu4.1
++resolute,1.47.2-3ubuntu4
++stonking,1.47.4-1
++tenacious,1.47.4-1

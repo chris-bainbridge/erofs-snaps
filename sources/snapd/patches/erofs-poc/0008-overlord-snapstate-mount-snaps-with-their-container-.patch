@@ -1,0 +1,399 @@
+From bf1ee58efeede951651b880890a0adb29cd405ca Mon Sep 17 00:00:00 2001
+From: Chris Bainbridge <chris.bainbridge@canonical.com>
+Date: Sun, 29 Nov 2026 16:13:56 +0000
+Subject: [PATCH 08/27] overlord/snapstate: mount snaps with their container
+ type
+
+The mount unit created when a snap is installed, and the ones rewritten
+after seeding, declared Type=squashfs unconditionally. Detect the
+container format of the snap blob with snapfile.MountFsType instead, so
+that squashfs snaps keep Type=squashfs and EROFS snaps get Type=erofs.
+
+In the post-seed rewrite the blob may not be readable from snapd's point
+of view, so fall back to squashfs (the only type that existed before
+EROFS support) rather than failing to seed.
+---
+ overlord/snapstate/backend/mountunit.go      |  18 +++-
+ overlord/snapstate/backend/mountunit_test.go |  75 +++++++++++++
+ overlord/snapstate/snapmgr.go                |  18 +++-
+ overlord/snapstate/snapstate_test.go         | 108 +++++++++++++++++++
+ 4 files changed, 211 insertions(+), 8 deletions(-)
+
+diff --git a/overlord/snapstate/backend/mountunit.go b/overlord/snapstate/backend/mountunit.go
+index 6751c7860a..8bababa670 100644
+--- a/overlord/snapstate/backend/mountunit.go
++++ b/overlord/snapstate/backend/mountunit.go
+@@ -28,6 +28,7 @@ import (
+ 	"github.com/snapcore/snapd/progress"
+ 	"github.com/snapcore/snapd/snap"
+ 	"github.com/snapcore/snapd/snap/integrity"
++	"github.com/snapcore/snapd/snap/snapfile"
+ 	"github.com/snapcore/snapd/systemd"
+ )
+ 
+@@ -44,30 +45,37 @@ type mountUnitOptions struct {
+ }
+ 
+ func addMountUnit(c snap.ContainerPlaceInfo, sysd systemd.Systemd, opts mountUnitOptions) error {
+-	squashfsPath := dirs.StripRootDir(c.MountFile())
++	containerPath := dirs.StripRootDir(c.MountFile())
+ 	whereDir := dirs.StripRootDir(c.MountDir())
+ 
++	// the mount unit must declare the type of the container being
++	// installed (squashfs or erofs)
++	fstype, err := snapfile.MountFsType(c.MountFile())
++	if err != nil {
++		return err
++	}
++
+ 	mountOptions := &systemd.MountUnitOptions{
+ 		Lifetime:                 systemd.Persistent,
+ 		Description:              c.MountDescription(),
+-		What:                     squashfsPath,
++		What:                     containerPath,
+ 		Where:                    whereDir,
+ 		PreventRestartIfModified: opts.PreventRestartIfModified,
+ 	}
+ 
+-	if err := sysd.ConfigureMountUnitOptions(mountOptions, "squashfs", opts.StartBeforeDriversLoad); err != nil {
++	if err := sysd.ConfigureMountUnitOptions(mountOptions, fstype, opts.StartBeforeDriversLoad); err != nil {
+ 		return err
+ 	}
+ 
+ 	if opts.IntegrityDataParams != nil {
+-		integrityMountOpts, err := opts.IntegrityDataParams.MountOptions(squashfsPath)
++		integrityMountOpts, err := opts.IntegrityDataParams.MountOptions(containerPath)
+ 		if err != nil {
+ 			return err
+ 		}
+ 		mountOptions.Options = append(mountOptions.Options, integrityMountOpts...)
+ 	}
+ 
+-	_, err := sysd.EnsureMountUnitFile(mountOptions)
++	_, err = sysd.EnsureMountUnitFile(mountOptions)
+ 	return err
+ }
+ 
+diff --git a/overlord/snapstate/backend/mountunit_test.go b/overlord/snapstate/backend/mountunit_test.go
+index c36df54c17..92e52679b4 100644
+--- a/overlord/snapstate/backend/mountunit_test.go
++++ b/overlord/snapstate/backend/mountunit_test.go
+@@ -22,6 +22,9 @@ package backend_test
+ import (
+ 	"errors"
+ 	"fmt"
++	"os"
++	"os/exec"
++	"path/filepath"
+ 
+ 	. "gopkg.in/check.v1"
+ 
+@@ -31,6 +34,7 @@ import (
+ 	"github.com/snapcore/snapd/overlord/snapstate/backend"
+ 	"github.com/snapcore/snapd/progress"
+ 	"github.com/snapcore/snapd/snap"
++	"github.com/snapcore/snapd/snap/erofs"
+ 	"github.com/snapcore/snapd/snap/integrity"
+ 	"github.com/snapcore/snapd/systemd"
+ 	"github.com/snapcore/snapd/systemd/systemdtest"
+@@ -51,6 +55,29 @@ func (s *mountunitSuite) TearDownTest(c *C) {
+ 	dirs.SetRootDir("")
+ }
+ 
++// makeFakeContainer writes a file with the container header of the given
++// format at the blob path of the snap. The tests using it only need the
++// container type to be detected, they never open the file.
++func makeFakeContainer(c *C, info *snap.Info, fstype string) {
++	// large enough for both the squashfs header at offset 0 and the EROFS
++	// superblock magic at offset 1024
++	content := make([]byte, 2048)
++	switch fstype {
++	case "squashfs":
++		copy(content, "hsqs")
++	case "erofs":
++		copy(content[1024:], []byte{0xe2, 0xe1, 0xf5, 0xe0})
++	default:
++		c.Fatalf("unknown format %q", fstype)
++	}
++	c.Assert(os.MkdirAll(dirs.SnapBlobDir, 0755), IsNil)
++	c.Assert(os.WriteFile(checkerBlobPath(info), content, 0644), IsNil)
++}
++
++func checkerBlobPath(info *snap.Info) string {
++	return filepath.Join(dirs.SnapBlobDir, fmt.Sprintf("%s_%s.snap", info.RealName, info.Revision))
++}
++
+ func (s *mountunitSuite) TestAddMountUnit(c *C) {
+ 	s.testAddMountUnit(c, backend.MountUnitOptions{})
+ }
+@@ -59,6 +86,48 @@ func (s *mountunitSuite) TestAddBeforeDriversMountUnit(c *C) {
+ 	s.testAddMountUnit(c, backend.MountUnitOptions{StartBeforeDriversLoad: true})
+ }
+ 
++func (s *mountunitSuite) TestAddMountUnitErofs(c *C) {
++	if _, err := exec.LookPath("mkfs.erofs"); err != nil {
++		c.Skip("mkfs.erofs not available")
++	}
++
++	info := &snap.Info{
++		SideInfo: snap.SideInfo{
++			RealName: "foo",
++			Revision: snap.R(13),
++		},
++		Version: "1.1",
++	}
++
++	// build a real EROFS container, so that its type is detected from the
++	// image itself
++	srcDir := c.MkDir()
++	c.Assert(os.MkdirAll(filepath.Join(srcDir, "meta"), 0755), IsNil)
++	c.Assert(os.WriteFile(filepath.Join(srcDir, "meta", "snap.yaml"), []byte("name: foo"), 0644), IsNil)
++	blob := checkerBlobPath(info)
++	c.Assert(os.MkdirAll(filepath.Dir(blob), 0755), IsNil)
++	erofsSn := erofs.New(blob)
++	c.Assert(erofsSn.Build(srcDir, &erofs.BuildOpts{SnapType: "app"}), IsNil)
++	defer erofsSn.Close()
++
++	var sysd *systemdtest.FakeSystemd
++	restore := systemd.MockNewSystemd(func(be systemd.Backend, roodDir string, mode systemd.InstanceMode, meter systemd.Reporter) systemd.Systemd {
++		sysd = &systemdtest.FakeSystemd{}
++		return sysd
++	})
++	defer restore()
++
++	err := backend.AddMountUnit(info, systemd.New(systemd.SystemMode, progress.Null), backend.MountUnitOptions{})
++	c.Assert(err, IsNil)
++
++	c.Check(sysd.ConfigureMountUnitOptionsCalls, DeepEquals, []systemdtest.ParamsForConfigureMountUnitOptions{
++		{
++			What:   "/var/lib/snapd/snaps/foo_13.snap",
++			Fstype: "erofs",
++		},
++	})
++}
++
+ func (s *mountunitSuite) TestAddMountUnitAppendsIntegrityMountOptions(c *C) {
+ 	var sysd *systemdtest.FakeSystemd
+ 	restore := systemd.MockNewSystemd(func(be systemd.Backend, roodDir string, mode systemd.InstanceMode, meter systemd.Reporter) systemd.Systemd {
+@@ -77,6 +146,8 @@ func (s *mountunitSuite) TestAddMountUnitAppendsIntegrityMountOptions(c *C) {
+ 		Architectures: []string{"all"},
+ 	}
+ 
++	makeFakeContainer(c, info, "squashfs")
++
+ 	opts := backend.MountUnitOptions{
+ 		IntegrityDataParams: &integrity.IntegrityDataParams{
+ 			Type:   "dm-verity",
+@@ -110,6 +181,8 @@ func (s *mountunitSuite) TestAddMountUnitErrorOnIntegrityMountOptions(c *C) {
+ 		Architectures: []string{"all"},
+ 	}
+ 
++	makeFakeContainer(c, info, "squashfs")
++
+ 	opts := backend.MountUnitOptions{
+ 		IntegrityDataParams: &integrity.IntegrityDataParams{
+ 			Type: "unexpected-type",
+@@ -140,6 +213,8 @@ func (s *mountunitSuite) testAddMountUnit(c *C, flags backend.MountUnitOptions)
+ 		Version:       "1.1",
+ 		Architectures: []string{"all"},
+ 	}
++	makeFakeContainer(c, info, "squashfs")
++
+ 	err := backend.AddMountUnit(info, systemd.New(systemd.SystemMode, progress.Null), flags)
+ 	c.Check(err, Equals, expectedErr)
+ 
+diff --git a/overlord/snapstate/snapmgr.go b/overlord/snapstate/snapmgr.go
+index 85397ac136..80a4a240cc 100644
+--- a/overlord/snapstate/snapmgr.go
++++ b/overlord/snapstate/snapmgr.go
+@@ -46,6 +46,7 @@ import (
+ 	"github.com/snapcore/snapd/snap/channel"
+ 	"github.com/snapcore/snapd/snap/naming"
+ 	"github.com/snapcore/snapd/snap/snapdir"
++	"github.com/snapcore/snapd/snap/snapfile"
+ 	"github.com/snapcore/snapd/snapdenv"
+ 	"github.com/snapcore/snapd/snapdtool"
+ 	"github.com/snapcore/snapd/store"
+@@ -1520,8 +1521,19 @@ func (m *SnapManager) ensureMountsUpdatedAfterSeed(deviceCtx DeviceContext) erro
+ 			if err != nil {
+ 				return err
+ 			}
+-			squashfsPath := dirs.StripRootDir(info.MountFile())
++			containerPath := dirs.StripRootDir(info.MountFile())
+ 			whereDir := dirs.StripRootDir(info.MountDir())
++
++			// the container format (squashfs or erofs) determines
++			// the type of the mount unit
++			fstype, err := snapfile.MountFsType(info.MountFile())
++			if err != nil {
++				// The container may not be readable from here. Fall
++				// back to the type used before EROFS support, as a
++				// mount of an unreadable snap cannot work anyway.
++				logger.Debugf("cannot determine container format of %q, assuming squashfs: %v", info.MountFile(), err)
++				fstype = "squashfs"
++			}
+ 			// Ensure mount files, but do not restart mount units
+ 			// of snap files if the units are modified as services
+ 			// in the snap have a Requires= on them. Otherwise the
+@@ -1542,12 +1554,12 @@ func (m *SnapManager) ensureMountsUpdatedAfterSeed(deviceCtx DeviceContext) erro
+ 			mountOptions := &systemd.MountUnitOptions{
+ 				Lifetime:                 systemd.Persistent,
+ 				Description:              info.MountDescription(),
+-				What:                     squashfsPath,
++				What:                     containerPath,
+ 				Where:                    whereDir,
+ 				PreventRestartIfModified: true,
+ 			}
+ 
+-			if err := sysd.ConfigureMountUnitOptions(mountOptions, "squashfs", startBeforeDriversLoad); err != nil {
++			if err := sysd.ConfigureMountUnitOptions(mountOptions, fstype, startBeforeDriversLoad); err != nil {
+ 				return err
+ 			}
+ 
+diff --git a/overlord/snapstate/snapstate_test.go b/overlord/snapstate/snapstate_test.go
+index 9d1ab06e9b..129a86853b 100644
+--- a/overlord/snapstate/snapstate_test.go
++++ b/overlord/snapstate/snapstate_test.go
+@@ -10999,6 +10999,34 @@ func (s *snapmgrTestSuite) TestResolveValidationSetsEnforcementErrorWithInvalidS
+ 	c.Assert(err, ErrorMatches, "cannot auto-resolve validation set constraints that require removing snaps: \"snap-a\"")
+ }
+ 
++// writeSnapBlob writes a fake snap container with the header of the given
++// format at the blob path of the snap. Only the magic is present: the tests
++// using this never open the container, they only need its type.
++func writeSnapBlob(c *C, name string, revision snap.Revision, fstype string) {
++	// large enough for both the squashfs header at offset 0 and the EROFS
++	// superblock magic at offset 1024
++	content := make([]byte, 2048)
++	switch fstype {
++	case "squashfs":
++		copy(content, "hsqs")
++	case "erofs":
++		copy(content[1024:], []byte{0xe2, 0xe1, 0xf5, 0xe0})
++	default:
++		c.Fatalf("unknown format %q", fstype)
++	}
++	c.Assert(os.MkdirAll(dirs.SnapBlobDir, 0755), IsNil)
++	blob := filepath.Join(dirs.SnapBlobDir, fmt.Sprintf("%s_%s.snap", name, revision))
++	c.Assert(os.WriteFile(blob, content, 0644), IsNil)
++}
++
++// writeBaseSnapBlobs writes fake snap blobs for the snaps that the base test
++// setup always keeps in state. They are visited as well when mount units are
++// rewritten after seeding.
++func writeBaseSnapBlobs(c *C) {
++	writeSnapBlob(c, "core", snap.R(1), "squashfs")
++	writeSnapBlob(c, "snapd", snap.R(1), "squashfs")
++}
++
+ func (s *snapmgrTestSuite) TestEnsureSnapStateRewriteMounts(c *C) {
+ 	s.testEnsureSnapStateRewriteMounts(c, "app")
+ }
+@@ -11030,6 +11058,10 @@ apps:
+ 	snaptest.MockSnapCurrent(c, testYaml, testSnapSideInfo)
+ 	s.state.Unlock()
+ 
++	// the mount unit type follows the container format
++	writeBaseSnapBlobs(c)
++	writeSnapBlob(c, "test-snap", snap.R(42), "squashfs")
++
+ 	what := fmt.Sprintf("%s/%s_%s.snap", "/var/lib/snapd/snaps", "test-snap", "42")
+ 	unitName := systemd.EscapeUnitNamePath(dirs.StripRootDir(filepath.Join(dirs.SnapMountDir, "test-snap", fmt.Sprintf("%s.mount", "42"))))
+ 	mountFile := filepath.Join(dirs.SnapServicesDir, unitName)
+@@ -11107,6 +11139,10 @@ apps:
+ 	snaptest.MockSnapCurrent(c, testYaml, testSnapSideInfo)
+ 	s.state.Unlock()
+ 
++	// the mount unit type follows the container format
++	writeBaseSnapBlobs(c)
++	writeSnapBlob(c, "test-snap", snap.R(42), "squashfs")
++
+ 	what := fmt.Sprintf("%s/%s_%s.snap", "/var/lib/snapd/snaps", "test-snap", "42")
+ 	unitName := systemd.EscapeUnitNamePath(dirs.StripRootDir(filepath.Join(dirs.SnapMountDir, "test-snap", fmt.Sprintf("%s.mount", "42"))))
+ 	mountFile := filepath.Join(dirs.SnapServicesDir, unitName)
+@@ -11141,6 +11177,74 @@ WantedBy=multi-user.target
+ 	c.Assert(mountFile, testutil.FileEquals, mountContent)
+ }
+ 
++func (s *snapmgrTestSuite) TestEnsureSnapStateRewriteMountsErofs(c *C) {
++	restore := snapstate.MockEnsuredMountsUpdated(s.snapmgr, false)
++	defer restore()
++
++	// no integrity data in this test
++	restore = snapstate.MockValidatedIntegrityData(func(st *state.State, snapID string, rev snap.Revision) (*integrity.IntegrityDataParams, error) {
++		return nil, integrity.ErrNoIntegrityDataFoundInRevision
++	})
++	defer restore()
++
++	testSnapSideInfo := &snap.SideInfo{RealName: "test-snap", Revision: snap.R(42)}
++	testSnapState := &snapstate.SnapState{
++		Sequence: snapstatetest.NewSequenceFromSnapSideInfos([]*snap.SideInfo{testSnapSideInfo}),
++		Current:  snap.R(42),
++		Active:   true,
++		SnapType: "app",
++	}
++	testYaml := `name: test-snap
++version: v1
++apps:
++  test-snap:
++    command: bin.sh
++`
++
++	s.state.Lock()
++	snapstate.Set(s.state, "test-snap", testSnapState)
++	snaptest.MockSnapCurrent(c, testYaml, testSnapSideInfo)
++	s.state.Unlock()
++
++	// the mount unit type follows the container format
++	writeBaseSnapBlobs(c)
++	writeSnapBlob(c, "test-snap", snap.R(42), "erofs")
++
++	what := fmt.Sprintf("%s/%s_%s.snap", "/var/lib/snapd/snaps", "test-snap", "42")
++	unitName := systemd.EscapeUnitNamePath(dirs.StripRootDir(filepath.Join(dirs.SnapMountDir, "test-snap", "42.mount")))
++	mountFile := filepath.Join(dirs.SnapServicesDir, unitName)
++	if osutil.FileExists(mountFile) {
++		c.Assert(os.Remove(mountFile), IsNil)
++	}
++
++	s.restarts[unitName] = 0
++
++	err := s.snapmgr.Ensure()
++	c.Assert(err, IsNil)
++
++	c.Check(s.restarts[unitName], Equals, 1)
++
++	expectedContent := fmt.Sprintf(`
++[Unit]
++Description=Mount unit for test-snap, revision 42
++After=snapd.mounts-pre.target
++Before=snapd.mounts.target
++
++[Mount]
++What=%s
++Where=%s/test-snap/42
++Type=erofs
++Options=nodev,ro,x-gdu.hide,x-gvfs-hide
++LazyUnmount=yes
++
++[Install]
++WantedBy=snapd.mounts.target
++WantedBy=multi-user.target
++`[1:], what, dirs.StripRootDir(dirs.SnapMountDir))
++
++	c.Assert(mountFile, testutil.FileEquals, expectedContent)
++}
++
+ type ensureSnapStateRewriteMountsCreatedOpts struct {
+ 	withIntegrityData  bool
+ 	dmverityDisabled   bool
+@@ -11198,6 +11302,10 @@ apps:
+ 	info := snaptest.MockSnapCurrent(c, testYaml, testSnapSideInfo)
+ 	s.state.Unlock()
+ 
++	// the mount unit type follows the container format
++	writeBaseSnapBlobs(c)
++	writeSnapBlob(c, "test-snap", snap.R(42), "squashfs")
++
+ 	what := fmt.Sprintf("%s/%s_%s.snap", "/var/lib/snapd/snaps", "test-snap", "42")
+ 	unitName := systemd.EscapeUnitNamePath(dirs.StripRootDir(filepath.Join(dirs.SnapMountDir, "test-snap", fmt.Sprintf("%s.mount", "42"))))
+ 	mountFile := filepath.Join(dirs.SnapServicesDir, unitName)
