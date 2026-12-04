@@ -72,8 +72,9 @@ erofs-utils, the source the host tools were built from (base `bf89f13`):
     git am /path/to/erofs-snaps/sources/erofs-utils/patches/dedupe-90824c9/*.patch
 
 For a `mkfs.erofs` with the tail-corruption fix, apply
-`patches/fix-interlaced-ztailpacking/` to `bf89f13` instead, or
-`patches/fix-interlaced-ztailpacking-90824c9/` on top of the `used` branch.
+`sources/erofs-utils/patches/fix-interlaced-ztailpacking/` to `bf89f13`
+instead, or `sources/erofs-utils/patches/fix-interlaced-ztailpacking-90824c9/`
+on top of the `used` branch.
 
 ## 2. Toolchain
 
