@@ -1,0 +1,149 @@
+{
+ "V0": {
+  "sessions_complete": 4,
+  "sessions_missing": 1,
+  "valid_boots": 13,
+  "invalid_boots": 10,
+  "first": 4,
+  "later": 9
+ },
+ "V0L": {
+  "sessions_complete": 2,
+  "sessions_missing": 3,
+  "valid_boots": 12,
+  "invalid_boots": 15,
+  "first": 5,
+  "later": 7
+ },
+ "V1": {
+  "sessions_complete": 4,
+  "sessions_missing": 1,
+  "valid_boots": 14,
+  "invalid_boots": 5,
+  "first": 4,
+  "later": 10
+ },
+ "V2": {
+  "sessions_complete": 5,
+  "sessions_missing": 0,
+  "valid_boots": 15,
+  "invalid_boots": 0,
+  "first": 5,
+  "later": 10
+ },
+ "V3": {
+  "sessions_complete": 3,
+  "sessions_missing": 2,
+  "valid_boots": 10,
+  "invalid_boots": 23,
+  "first": 3,
+  "later": 7
+ },
+ "V4": {
+  "sessions_complete": 4,
+  "sessions_missing": 1,
+  "valid_boots": 12,
+  "invalid_boots": 12,
+  "first": 4,
+  "later": 8
+ },
+ "V5": {
+  "sessions_complete": 4,
+  "sessions_missing": 1,
+  "valid_boots": 14,
+  "invalid_boots": 7,
+  "first": 4,
+  "later": 10
+ }
+}
+
+V0
+  later boot session ready (s)     n= 9 median=     19.57 [     19.27,     20.02] mean=     19.61 [     19.41,     19.81]
+  first boot session ready (s)     n= 4 median=    100.60 [    100.09,    101.04] mean=    100.58 [    100.20,    100.96]
+  first boot snapd.seeded marker from qemu start (s) n= 4 median=     85.30 [     84.83,     85.78] mean=     85.30 [     84.93,     85.67]
+  first boot snapd.seeded service runtime (s) n= 4 median=     68.06 [     67.24,     68.45] mean=     67.95 [     67.49,     68.35]
+  later boot graphical.target (s)  n= 9 median=     17.05 [     16.78,     17.44] mean=     17.04 [     16.86,     17.21]
+  cold read wall (s)               n= 9 median=     40.73 [     40.49,     41.24] mean=     40.79 [     40.57,     41.04]
+  cold read (MB/s)                 n= 9 median=    252.70 [    249.56,    254.21] mean=    252.34 [    250.84,    253.70]
+  SUnreclaim (kB)                  n= 9 median= 210272.00 [ 210024.00, 210576.00] mean= 210343.11 [ 210165.78, 210538.67]
+  MemAvailable (kB)                n= 9 median=7207320.00 [7201676.00,7217440.00] mean=7207966.67 [7203874.22,7212179.56]
+  Cached (kB)                      n= 9 median=1252712.00 [1250484.00,1258432.00] mean=1254280.00 [1252138.22,1256501.78]
+
+V0L
+  later boot session ready (s)     n= 7 median=     19.91 [     19.62,     20.18] mean=     19.91 [     19.71,     20.09]
+  first boot session ready (s)     n= 5 median=     94.09 [     92.80,     99.27] mean=     94.62 [     93.07,     96.95]
+  first boot snapd.seeded marker from qemu start (s) n= 5 median=     78.33 [     77.39,     82.92] mean=     78.96 [     77.60,     80.98]
+  first boot snapd.seeded service runtime (s) n= 5 median=     64.33 [     64.23,     67.40] mean=     65.13 [     64.29,     66.36]
+  later boot graphical.target (s)  n= 7 median=     17.00 [     16.72,     17.22] mean=     16.99 [     16.81,     17.16]
+  cold read wall (s)               n= 7 median=     40.76 [     40.66,     41.38] mean=     40.89 [     40.61,     41.19]
+  cold read (MB/s)                 n= 7 median=    252.80 [    249.00,    253.43] mean=    251.99 [    250.18,    253.70]
+  SUnreclaim (kB)                  n= 7 median= 216268.00 [ 216088.00, 216672.00] mean= 216406.86 [ 216120.57, 216722.86]
+  MemAvailable (kB)                n= 7 median=7195844.00 [7191536.00,7212364.00] mean=7199224.00 [7191864.00,7206904.57]
+  Cached (kB)                      n= 7 median=1235412.00 [1226980.00,1237192.00] mean=1232998.86 [1229480.57,1236207.43]
+
+V1
+  later boot session ready (s)     n=10 median=     14.46 [     14.29,     14.63] mean=     14.48 [     14.36,     14.61]
+  first boot session ready (s)     n= 4 median=     87.54 [     87.06,     97.75] mean=     89.97 [     87.20,     95.15]
+  first boot snapd.seeded marker from qemu start (s) n= 4 median=     76.88 [     76.43,     86.94] mean=     79.28 [     76.56,     84.38]
+  first boot snapd.seeded service runtime (s) n= 4 median=     63.27 [     62.88,     73.22] mean=     65.66 [     62.99,     70.72]
+  later boot graphical.target (s)  n=10 median=     16.89 [     16.66,     17.07] mean=     16.91 [     16.78,     17.06]
+  cold read wall (s)               n=10 median=     11.07 [     11.00,     11.14] mean=     11.07 [     11.02,     11.12]
+  cold read (MB/s)                 n=10 median=    931.10 [    924.79,    936.86] mean=    931.08 [    926.79,    935.35]
+  SUnreclaim (kB)                  n=10 median= 217358.00 [ 217148.00, 217444.00] mean= 217300.00 [ 217121.20, 217460.80]
+  MemAvailable (kB)                n=10 median=7187586.00 [7181652.00,7190300.00] mean=7186118.80 [7182295.60,7189585.20]
+  Cached (kB)                      n=10 median=1254430.00 [1250984.00,1261508.00] mean=1255432.80 [1251511.60,1259329.20]
+
+V2
+  later boot session ready (s)     n=10 median=     14.25 [     13.90,     14.44] mean=     14.22 [     14.04,     14.40]
+  first boot session ready (s)     n= 5 median=     84.57 [     83.44,     85.46] mean=     84.57 [     83.94,     85.16]
+  first boot snapd.seeded marker from qemu start (s) n= 5 median=     74.44 [     73.33,     75.27] mean=     74.39 [     73.78,     74.94]
+  first boot snapd.seeded service runtime (s) n= 5 median=     61.71 [     61.25,     63.52] mean=     62.03 [     61.48,     62.79]
+  later boot graphical.target (s)  n=10 median=     17.28 [     17.04,     17.50] mean=     17.25 [     17.10,     17.41]
+  cold read wall (s)               n=10 median=      6.92 [      6.83,      7.06] mean=      6.95 [      6.88,      7.04]
+  cold read (MB/s)                 n=10 median=   1714.13 [   1680.39,   1736.20] mean=   1708.10 [   1687.74,   1725.57]
+  SUnreclaim (kB)                  n=10 median= 206712.00 [ 206388.00, 206830.00] mean= 206672.80 [ 206494.40, 206868.80]
+  MemAvailable (kB)                n=10 median=7216854.00 [7212612.00,7222158.00] mean=7217652.40 [7213874.80,7221675.60]
+  Cached (kB)                      n=10 median=1175182.00 [1159572.00,1183760.00] mean=1172436.80 [1164939.20,1179533.60]
+
+V3
+  later boot session ready (s)     n= 7 median=     14.27 [     14.04,     14.47] mean=     14.26 [     14.11,     14.40]
+  first boot session ready (s)     n= 3 median=     84.61 [     82.89,     84.69] mean=     84.06 [     82.89,     84.69]
+  first boot snapd.seeded marker from qemu start (s) n= 3 median=     74.24 [     72.69,     74.31] mean=     73.74 [     72.69,     74.31]
+  first boot snapd.seeded service runtime (s) n= 3 median=     61.39 [     61.13,     61.84] mean=     61.45 [     61.13,     61.84]
+  later boot graphical.target (s)  n= 7 median=     17.16 [     16.99,     17.25] mean=     17.15 [     17.03,     17.26]
+  cold read wall (s)               n= 7 median=      8.91 [      8.77,      8.98] mean=      8.88 [      8.80,      8.95]
+  cold read (MB/s)                 n= 7 median=   1331.08 [   1320.56,   1353.39] mean=   1336.97 [   1326.19,   1348.83]
+  SUnreclaim (kB)                  n= 7 median= 210740.00 [ 210572.00, 211028.00] mean= 210754.86 [ 210609.71, 210912.57]
+  MemAvailable (kB)                n= 7 median=7206396.00 [7203048.00,7218580.00] mean=7211076.00 [7204725.14,7218158.86]
+  Cached (kB)                      n= 7 median=1430280.00 [1423744.00,1462320.00] mean=1439937.14 [1426206.86,1455769.14]
+
+V4
+  later boot session ready (s)     n= 8 median=     14.41 [     14.06,     14.48] mean=     14.32 [     14.15,     14.49]
+  first boot session ready (s)     n= 4 median=     84.11 [     83.81,     84.93] mean=     84.24 [     83.87,     84.68]
+  first boot snapd.seeded marker from qemu start (s) n= 4 median=     73.80 [     73.37,     74.64] mean=     73.90 [     73.47,     74.38]
+  first boot snapd.seeded service runtime (s) n= 4 median=     60.97 [     60.52,     61.91] mean=     61.09 [     60.62,     61.62]
+  later boot graphical.target (s)  n= 8 median=     17.34 [     16.95,     17.39] mean=     17.19 [     16.99,     17.37]
+  cold read wall (s)               n= 8 median=      8.22 [      8.19,      8.43] mean=      8.27 [      8.20,      8.35]
+  cold read (MB/s)                 n= 8 median=   1443.90 [   1407.67,   1449.10] mean=   1434.50 [   1420.72,   1446.34]
+  SUnreclaim (kB)                  n= 8 median= 214714.00 [ 214616.00, 214968.00] mean= 214783.00 [ 214663.00, 214912.00]
+  MemAvailable (kB)                n= 8 median=7207582.00 [7194082.00,7221812.00] mean=7206417.50 [7198069.50,7214648.50]
+  Cached (kB)                      n= 8 median=1805112.00 [1799668.00,1812940.00] mean=1805793.00 [1801699.50,1810028.50]
+
+V5
+  later boot session ready (s)     n=10 median=     14.67 [     14.57,     14.90] mean=     14.76 [     14.54,     15.03]
+  first boot session ready (s)     n= 4 median=     84.12 [     83.14,     84.38] mean=     83.94 [     83.41,     84.30]
+  first boot snapd.seeded marker from qemu start (s) n= 4 median=     73.65 [     72.45,     73.96] mean=     73.43 [     72.79,     73.88]
+  first boot snapd.seeded service runtime (s) n= 4 median=     61.12 [     60.76,     61.42] mean=     61.10 [     60.82,     61.39]
+  later boot graphical.target (s)  n=10 median=     17.42 [     17.13,     17.50] mean=     17.32 [     17.15,     17.46]
+  cold read wall (s)               n=10 median=      9.18 [      9.11,      9.37] mean=      9.24 [      9.15,      9.35]
+  cold read (MB/s)                 n=10 median=   1291.95 [   1266.79,   1300.44] mean=   1283.95 [   1268.78,   1296.71]
+  SUnreclaim (kB)                  n=10 median= 214748.00 [ 214292.00, 214830.00] mean= 214563.20 [ 214280.00, 214810.00]
+  MemAvailable (kB)                n=10 median=7210052.00 [7201100.00,7213104.00] mean=7208692.40 [7203460.00,7214327.20]
+  Cached (kB)                      n=10 median=1788612.00 [1784108.00,1801626.00] mean=1792064.40 [1785456.00,1798972.40]
+
+decision vs V0L
+  V1  rel_later=-27.3% rel_seed=+0.4% holm_p=1.4e-13/0.91 d=-23/0.086 size=90.6% cluster_n=5 cluster_holm_p=3.2e-09 migrate=False
+  V2  rel_later=-28.6% rel_seed=-5.8% holm_p=3.5e-15/0.02 d=-20/-2.7 size=151.0% cluster_n=5 cluster_holm_p=3.6e-10 migrate=False
+  V3  rel_later=-28.4% rel_seed=-6.6% holm_p=1.2e-13/0.02 d=-23/-2.7 size=97.0% cluster_n=4 cluster_holm_p=2.3e-09 migrate=False
+  V4  rel_later=-28.0% rel_seed=-6.4% holm_p=3e-14/0.02 d=-21/-2.9 size=93.2% cluster_n=4 cluster_holm_p=2.5e-08 migrate=False
+  V5  rel_later=-25.9% rel_seed=-7.0% holm_p=2.1e-14/0.02 d=-14/-3.1 size=83.3% cluster_n=5 cluster_holm_p=1.8e-07 migrate=False

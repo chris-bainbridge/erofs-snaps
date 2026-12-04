@@ -1,0 +1,11 @@
+block	pos	arm	mac	sid
+1	1	IoT-zstd	52:54:00:00:00:01	b1-IoT-zstd
+1	2	IoT-xz	52:54:00:00:00:02	b1-IoT-xz
+2	1	IoT-zstd	52:54:00:00:00:03	b2-IoT-zstd
+2	2	IoT-xz	52:54:00:00:00:04	b2-IoT-xz
+3	1	IoT-zstd	52:54:00:00:00:05	b3-IoT-zstd
+3	2	IoT-xz	52:54:00:00:00:06	b3-IoT-xz
+4	1	IoT-xz	52:54:00:00:00:07	b4-IoT-xz
+4	2	IoT-zstd	52:54:00:00:00:08	b4-IoT-zstd
+5	1	IoT-xz	52:54:00:00:00:09	b5-IoT-xz
+5	2	IoT-zstd	52:54:00:00:00:0a	b5-IoT-zstd

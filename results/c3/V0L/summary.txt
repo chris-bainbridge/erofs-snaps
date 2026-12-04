@@ -1,0 +1,25 @@
+# V0L build summary (C.3b, 2026-12-01)
+
+variant      V0L: V0's blobs repacked with each blob's shipped compression
+             and block size (xz/lzo/zstd 128K), EROFS snapd + EROFS-capable
+             pc-kernel, all-local seed (Amendment 3 decision baseline)
+master       V0L-master.img sha256 10112d643ca203f183f81e6e4255c494a71c7acc5f04846110f7e9bf44bd8053
+size         21,491,613,696 B apparent, 2,372,931,584 B allocated (4,634,632
+             blocks x 512 B) - the master's own bytes on NVMe
+seed total   2,331,557,888 B (26 blobs, 25 squashfs + pc-kernel squashfs)
+seed w/o pc-kernel 1,943,330,816 B
+V0 reference 2,395,197,440 B / 2,006,970,368 B without pc-kernel
+             -> V0L is 96.8% of V0 (w/o pc-kernel)
+conversion   wall 74.19 s at --jobs 4 --workers 16; 180.0 s of job time
+build.sh     21.43 s (go-build + ubuntu-image); pc.img in RAM 7.34 -> 2.37 GB
+copy-out     sparse-copy 2,372,927,488 B written in 59.4 s at 40.0 MB/s
+NVMe bytes   attributable: 2.37 GB (the single master copy).  Device-wide
+             /proc/diskstats nvme0n1 delta over the build window: 7.25 GB
+             (two cotenants' VMs were running; not attributable)
+peak memory  not sampled continuously; max observed sample 8.23 GB
+             (memory.current) during conversion+assembly
+equality     every converted blob's sha256 matches its input (seed-audit.tsv
+             matches_input=yes, 26/26); 23/23 converted blobs with an empty
+             .verify diff; snapd (606), core26 (6,935) and gnome-46-2404
+             (23,641 entries) manifests identical A vs C
+             (results/c3/equality/V0L-*)

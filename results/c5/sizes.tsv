@@ -1,0 +1,14 @@
+# C.5 sweep inputs: per-arm size and build cost (from C.3/C.3a/C.3b plus the
+# V5 rebuild).  Columns are tab-separated:
+#   arm  flags  seed_bytes  seed_excl_kernel  pct_of_V0L  convert_wall_s
+#   mkfs16_s mkfs4_s  build.sh_s  master_sha256
+# seed bytes are the 26 seeded blobs; "excl kernel" drops the 388,227,072 B
+# pc-kernel snap, which is squashfs in every arm.  mkfs16/4 are the
+# gnome-46-2404 (616 MB) payload alone, from c3/time/mkfs.tsv.
+V0	shipped as-built: xz/lzo/zstd squashfs 128K	2392326144	2004643840	103.2	-	-	-	-	bbd3da50754af722fb5b5767a620c728d8fbb1da16a63acb966e03d40e05cf6d
+V0L	shipped per-blob compression, squashfs 128K	2331557888	1943330816	100.0	74.2	12.6	12.3	21.4	10112d643ca203f183f81e6e4255c494a71c7acc5f04846110f7e9bf44bd8053
+V1	squashfs zstd, 128K	2149732352	1761505280	90.6	72.5	13.2	13.0	18.4	0434fcac60cc0b6c7ba6dfa541957b1cc6ba175c15e7183622ba83e7675c8ae6
+V2	erofs lz4hc,12 C4096, no fragments	3323011072	2934784000	151.0	35.3	9.3	15.6	28.3	0f3e775a7113a06a56dfc7c7ee968cec41990a41ce3987e3b301248ad7382773
+V3	erofs zstd,9 C65536 fragments+ztailpacking	2272841728	1884614656	97.0	88.5	37.4	67.2	31.7	86778eba254ac5c1dbf4d2f44fd19bbc892e7ef1528a565743fcdf32fbc90279
+V4	erofs zstd,9 C262144 fragments+ztailpacking	2199281664	1811054592	93.2	118.1	40.0	73.7	30.9	52fd6b3ebf43e3cb94b7ec4eed0e228cf2944604d9e685bc7ee307d14681b9f9
+V5	erofs zstd,19 C262144 fragments (Amendment 5: no ztailpacking)	2007773184	1619546112	83.3	1399.1	863.8	1169.4	146.0	9905b768942ffddf7e900d15703a397ca657621c48db82157e1b4b17717af312

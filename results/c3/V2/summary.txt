@@ -1,0 +1,29 @@
+# V2 build summary (C.3b, 2026-12-01)
+
+variant      V2: erofs lz4hc,12 -C4096, no fragments; EROFS snapd +
+             EROFS-capable pc-kernel; all-local seed
+master       V2-master.img sha256 0f3e775a7113a06a56dfc7c7ee968cec41990a41ce3987e3b301248ad7382773
+size         21,491,613,696 B apparent, 3,379,482,624 B allocated on NVMe
+             (6,600,552 blocks x 512 B)
+seed total   3,323,011,072 B (26 blobs: 25 erofs + pc-kernel squashfs)
+seed w/o pc-kernel 2,934,784,000 B = 151.0% of V0L
+conversion   wall 35.32 s at --jobs 4 --workers 16; 51.0 s of job time
+build.sh     28.32 s (go-build + ubuntu-image)
+copy-out     sparse-copy 3,379,478,528 B written in 84.9 s at 39.8 MB/s
+NVMe bytes   attributable: 3.38 GB (single master copy).  Device-wide
+             nvme0n1 delta over the build window: 3.39 GB (co-tenant VMs
+             wrote almost nothing in this window)
+GUARD        This variant EXCEEDS the 2.3 GB/variant NVMe budget and the
+             3 GB stop threshold by 0.38 GB.  Cause: lz4hc -C4096 is the
+             size-worst arm by construction (high-throughput codec, no
+             fragments); the seed is 151% of V0L, so the copy is
+             proportionally larger.  The write was rate-limited (39.8 MB/s,
+             ionice -c3) and in flight when the threshold was crossed;
+             recorded rather than hidden, and not treated as a runaway.
+memory       peak memory.current 25.77 GB = memory.high (24 GiB) during
+             copy-out; the cgroup throttled, memory.events max=0 (no OOM).
+             Cause: inputs (3.38 GB in tmpfs) + pc.img (3.38 GB) + the
+             destination's dirty page cache + master page cache.
+equality     23/23 converted blobs with an empty .verify diff; snapd (606),
+             core26 (6,935), gnome-46-2404 (23,641 entries) identical A vs C
+             (results/c3/equality/V2-*)

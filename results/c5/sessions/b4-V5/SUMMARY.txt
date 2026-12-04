@@ -1,0 +1,1 @@
+first-1: rows=1 last_valid=1 reasons=- session=84.053 coldread=9.761 conns=106.000; later-1: rows=1 last_valid=1 reasons=- session=14.605 coldread=9.062 conns=106.000; later-2: rows=1 last_valid=1 reasons=- session=14.712 coldread=9.289 conns=106.000

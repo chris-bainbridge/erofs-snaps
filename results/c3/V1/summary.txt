@@ -1,0 +1,19 @@
+# V1 build summary (C.3b, 2026-12-01)
+
+variant      V1: squashfs zstd, mksquashfs default level, 128K blocks;
+             EROFS snapd + EROFS-capable pc-kernel; all-local seed
+master       V1-master.img sha256 0434fcac60cc0b6c7ba6dfa541957b1cc6ba175c15e7183622ba83e7675c8ae6
+size         21,491,613,696 B apparent, 2,188,259,328 B allocated on NVMe
+             (the master's own bytes, 4,273,944 blocks x 512 B)
+seed total   2,149,732,352 B (26 blobs, 25 squashfs + pc-kernel squashfs)
+seed w/o pc-kernel 1,761,505,280 B = 90.6% of V0L
+conversion   wall 72.48 s at --jobs 4 --workers 16; 175.1 s of job time
+build.sh     18.36 s (go-build + ubuntu-image)
+copy-out     sparse-copy 2,188,259,328 B written in 54.7 s at 40.0 MB/s
+NVMe bytes   attributable: 2.19 GB (the single master copy).  Device-wide
+             delta not instrumented for this variant (co-tenant VMs write
+             to the same NVMe; see V2/V3/V5 for the measured window).
+peak memory  max observed sample 12.83 GB (memory.current) during assembly
+equality     23/23 converted blobs with an empty .verify diff; snapd (606),
+             core26 (6,935) and gnome-46-2404 (23,641 entries) manifests
+             identical A vs C (results/c3/equality/V1-*)

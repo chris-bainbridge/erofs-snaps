@@ -1,0 +1,20 @@
+# V3 build summary (C.3b, 2026-12-01)
+
+variant      V3: erofs zstd,9 -C65536 -Efragments,ztailpacking; EROFS snapd +
+             EROFS-capable pc-kernel; all-local seed
+master       V3-master.img sha256 86778eba254ac5c1dbf4d2f44fd19bbc892e7ef1528a565743fcdf32fbc90279
+size         21,491,613,696 B apparent, 2,313,293,824 B allocated on NVMe
+             (4,518,152 blocks x 512 B)
+seed total   2,272,841,728 B (26 blobs: 25 erofs + pc-kernel squashfs)
+seed w/o pc-kernel 1,884,614,656 B = 97.0% of V0L
+conversion   wall 88.49 s at --jobs 4 --workers 16; 255.4 s of job time
+build.sh     31.65 s (go-build + ubuntu-image)
+copy-out     sparse-copy 2,313,293,824 B written in 58.7 s at 39.4 MB/s
+NVMe bytes   attributable: 2.31 GB (single master copy).  Device-wide
+             nvme0n1 delta over the build window: 2.31 GB
+memory       peak memory.current 25.77 GB (= memory.high) during copy-out,
+             the same transient as V2: RAM inputs + pc.img + master page
+             cache.  memory.events max=0, no OOM.
+equality     23/23 converted blobs with an empty .verify diff; snapd (606),
+             core26 (6,935), gnome-46-2404 (23,641 entries) identical A vs C
+             (results/c3/equality/V3-*)

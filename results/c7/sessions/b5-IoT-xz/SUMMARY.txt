@@ -1,0 +1,1 @@
+scheduled boots: first-1:valid, later-1:valid, later-2:valid

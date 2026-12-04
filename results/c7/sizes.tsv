@@ -1,0 +1,3 @@
+arm	master	sha256	size_bytes	allocated_bytes	seed_used_bytes	seed_size_bytes
+IoT-xz	$EROFS_SNAPS_WORK/c7/IoT-xz/IoT-xz-master.img	e6d21a4bc21fd970a684569992afb7fe0b2f02b0ff70515c6491dfd0772023b4	4311744512	531144704	522997760	1238899200
+IoT-zstd	$EROFS_SNAPS_WORK/c7/IoT-zstd/IoT-zstd-master.img	0c9384159f76ee4638979398741b94c0c0eea943605e9ee828df165e8eac2a85	4311744512	936116224	535166976	1238899200
