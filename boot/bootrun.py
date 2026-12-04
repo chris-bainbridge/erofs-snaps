@@ -17,7 +17,7 @@ kernel start (/proc/uptime, journal short-monotonic).  The guest prints three
     elapsed_from_qemu_start = guest_kernel_epoch + marker_mono - host_t0
 
 where host_t0 is taken immediately before qemu is spawned (firmware time is
-therefore included, as the issue requires: "time from qemu start").
+therefore included, as the investigation requires: "time from qemu start").
 
 usage: bootrun.py --master IMG --overlay IMG --variant V0 --kind first|later
                   --index N --outdir DIR --mac MAC [options]

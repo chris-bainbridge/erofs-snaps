@@ -62,7 +62,8 @@ the expected shape: the fix only changes the output when a file's
 incompressible tail takes the packed inode's raw-inline branch with
 `INTERLACED_PCLUSTER` set (the `-Efragments,ztailpacking` trigger), and
 none of the V3/V4 payload files reaches it at `zstd,9`.  That is exactly
-the "clean by input luck" status the issue recorded, now confirmed against
+the "clean by input luck" status the investigation recorded, now confirmed
+against
 the fixed writer: rebuilding V3/V4 keeps the masters' blob digests
 unchanged, so the fix is a no-op for these two arms and does not invalidate
 their content-equality evidence.

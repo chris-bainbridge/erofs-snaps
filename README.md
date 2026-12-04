@@ -43,6 +43,7 @@ no binary snaps, no VM images and no raw serial logs.
     bench/       host gate, guest benchmark driver, analysis helpers
     guest/       in-guest build scripts for the compression arms
     repro/       standalone erofs-utils tail-corruption reproducer
+    vm/          small qemu launch/QMP helpers used by the bench scripts
     tests/       unit tests for the boot rules and qemu block parser
     hints/       mkfs.erofs compression-hint files used by the bench arms
     patches/     hand-written / uncommitted diffs (not from a local commit)

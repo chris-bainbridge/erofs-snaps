@@ -7,7 +7,8 @@ invalid row is `cotenant`.  "Complete" means no further sessions will be
 run, **not** that the registered N was reached (see the N label below).
 The `analysis-final.*` files mean "final analysis", not "full N".
 
-This version corrects the report after `VERIFICATION.md` (df5e43c).  The
+This version corrects the report after `VERIFICATION.md` (private
+development history).  The
 only code change it needed was in `analyse.py`: it had loaded the
 superseded `sessions/b2-V0L.attempt-*` directory, although PLAN says an
 interrupted session is re-run from scratch and the kept attempt is
@@ -199,20 +200,21 @@ mtime).  First boots wrote 3.4-4.7 GB to the overlay, later boots ~40 MB.
 
 ## Anomalies / findings
 
-1. **Host contention shaped the sample.**  Cotenants' VMs (the VM-lab gate
-   campaigns, e2e VMs and `stonking5`) kept other qemu at 125-448% of a host
+1. **Host contention shaped the sample.**  Cotenants' VMs (benchmark, end-to-end and
+   test VMs) kept other qemu at 125-448% of a host
    CPU in most windows on 2026-12-02; the runner auto-paused twice
    (08:11Z, 11:19Z).  All 9 MISSING sessions are from that day.
 2. **The 2026-12-03 resumed run was clean:** 20 sessions, all COMPLETE,
    60 of 60 boots valid, 0 invalid, 0 new missing -- 3 h 46 min, no pause.
 3. `c2/build-variant.sh` had a shell syntax error from the
    failed-conversion guard; `bash -n` failed and no variant could be built.
-   Fixed in 2de5b7b (no image had been assembled with it).
+   Fixed during the sweep (no image had been assembled with it).
 4. `results/c5/run-sweep.sh` first read the plan on stdin; a child consumed
-   the remaining lines and it stopped after one session.  Fixed in 00a771d
+   the remaining lines and it stopped after one session.  Fixed during
+   the sweep
    (fd 3, harness only).
 5. `analyse.py` counted the superseded `b2-V0L.attempt-*` directory.  Fixed
-   in this commit (excluded, sessions counted from `plan.tsv`); the clean
+   in the analysis fix (excluded, sessions counted from `plan.tsv`); the clean
    set is V0L 5 first / 7 later and 162 rows, and the decision is unchanged.
 6. V5's original flags are corrupt at zstd,19 + ztailpacking
    (`V5-blocked.md`, filed separately); the amended V5 is content-equal.
@@ -229,12 +231,14 @@ mtime).  First boots wrote 3.4-4.7 GB to the overlay, later boots ~40 MB.
 
 ## Files
 
-* `PLAN.md` (pre-registration, commit d2849bd, before any data),
+* `PLAN.md` (pre-registration, committed before any data),
   `plan.tsv`, `run-sweep.sh`, `host-quiet.py`, `analyse.py`, `sizes.tsv`,
   `conns-smoke/`.
-* `sessions/<block>-<arm>/`: `runs.csv`, `logs/` (serial, probe, qemu,
-  boot.json), `host-sampler.log`, `SUMMARY.txt`, `COMPLETE`/`MISSING`;
-  `b2-V0L.attempt-*` is the superseded partial attempt (evidence only).
+* `sessions/<block>-<arm>/`: this archive keeps `runs.csv`, `SUMMARY.txt`
+  and the `COMPLETE`/`MISSING` marker.  The raw serial/probe/qemu logs,
+  `boot.json` and `host-sampler.log` are part of the private development
+  record and are not included.  `b2-V0L.attempt-*` is the superseded
+  partial attempt (runs.csv only).
 * `analysis-final.{txt,json}`: every metric per arm with bootstrap CIs,
   Welch/Holm results (boot and cluster level) and correctness checks.
   "final" = no further sessions, not full N.

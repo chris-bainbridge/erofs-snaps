@@ -5,8 +5,7 @@ Amendment 6 of the EROFS-for-snaps investigation: a cheap
 zstd.  This is a descriptive guideline, **not** a decision rule; the C.6
 result stands.
 
-Pre-registered plan: `PLAN.md`, committed as `03f2daf` before the first data
-boot.  Analysis: `analysis.json`, `analysis.txt` (produced by `analyse.py`
+Pre-registered plan: `PLAN.md`, committed before the first data boot.  Analysis: `analysis.json`, `analysis.txt` (produced by `analyse.py`
 over every valid boot of all 10 sessions).
 
 ## Seeds and arms
@@ -41,8 +40,9 @@ bootloader constraint, not a format result.
 
 Reference smoke of the unmodified official image at 512 MB: console-conf
 prompt at 31.8 s from qemu start, no SSH by design.  It cannot be driven
-headlessly and is reference only (`smoke/official/`).  Both arms booted at
-512 MB in the smoke pair (`smoke/IoT-xz/`, `smoke/IoT-zstd/`).
+headlessly and is reference only.  Both arms booted at 512 MB in the smoke
+pair.  The raw smoke logs and per-boot JSONs are part of the private
+development record and are not included.
 
 ## Validity and counts
 
@@ -98,7 +98,7 @@ xz-compressed).  For the desktop decision, C.6 remains authoritative.
   therefore uses the same xz/128K pc-kernel repack as the xz arm; only the
   other four blobs differ.  Recorded in `IoT-zstd/BUILD-RECORD.md` before
   data.
-* **PSI parsing (commit `c796cb8`, after the first session).**  The probe's
+* **PSI parsing (a post-first-session change).**  The probe's
   `some="$line"` lost its quotes in the guest shell, so `parse_pairs` stored
   only `some`/`full`.  The runner now recovers the intact lines from the
   raw probe output and the first session's CSV rows were backfilled from its
@@ -124,7 +124,6 @@ xz-compressed).  For the desktop decision, C.6 remains authoritative.
 
 ## Commits
 
-Plan and code: `03f2daf`.  First data session: `333352b`.  PSI parser fix:
-`c796cb8`.  Sessions: `3537e0a`, `1b52643`, `e36a1e5`, `bb14787`, `b3ab7b3`,
-`a5c00b5`, `82b5a94`, `f611577`, `3c8097d`.  This results commit follows
-them.
+Plan and code: the pre-registration commit.  First data session: the first
+per-session commit.  PSI parser fix: one post-first-session commit.
+Sessions: one commit per session.  This results commit follows them.

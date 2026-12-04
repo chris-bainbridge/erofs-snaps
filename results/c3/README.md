@@ -23,7 +23,7 @@ decision baseline), **V1**, **V2**, **V3**, **V4** (built in C.3a,
 * boots: one fresh qcow2 overlay per first boot in a RAM scratch,
   **`cache=unsafe`** (Amendment 4a, the host rule for disposable RAM
   overlays, identical for every arm), NVMe master is read-only backing
-  (`boot/bootrun.py`, commit eeb2a93).
+  (`boot/bootrun.py`).
 
 ## Size and build cost
 
@@ -174,7 +174,8 @@ six repacked arms now have the same set.
 touched `memory.high` (25.77 GB of the 24 GiB cgroup limit) on V2 and V3
 during copy-out: RAM inputs + `pc.img` + the destination's dirty page cache
 + master page cache.  `memory.events max=0`, no OOM in any build; sampled
-traces are committed as `V2/memory-V2.log` and `V3/memory-V3.log`.  One
+traces were recorded as `V2/memory-V2.log` and `V3/memory-V3.log` (not
+included in this archive).  One
 variant at a time, scratch cleared between variants, page cache dropped before
 each build.
 
@@ -192,10 +193,12 @@ C2_RAM_ROOT=$C2_RAM_ROOT c2/mkfs-sweep.sh "$C2_RAM_ROOT" V0L V1 V2 V3 V4
 boot/run-boots.sh --variant V0L \
     --master $EROFS_SNAPS_WORK/c3/V0L/V0L-master.img \
     --out results/c3/smoke-v0l --first 1 --later 1 --label SMOKE \
-    --mac 52:54:00:00:00:01 --ssh-key ~/.ssh/id_ed25519 \
-    --replace-cap 1 --destroy --overlay-dir "$SCRATCH/overlays-v0l"
+    --mac 52:54:00:00:00:01 --ssh-key "$EROFS_SSH_KEY" \
+    --replace-cap 1 --destroy --overlay-dir "$EROFS_SNAPS_RAM/overlays-v0l"
 ```
 
-Per-arm evidence: `V0L/ V1/ V2/ V3/` (BUILD-RECORD.md, seed-audit.tsv,
-convert-times.txt, build.log, summary.txt), `smoke-*/` (runs.csv, boot.json,
-serial/probe logs, host sampler), `conns/`, `equality/`, `V5-blocked.md`.
+Included per-arm evidence: `V0L/ V1/ V2/ V3/ V4/ V5/` (BUILD-RECORD.md,
+seed-audit.tsv, summary.txt), `mkfs.tsv` and `V5-blocked.md`.  The raw
+build logs, conversion timings, smoke boot logs, connection dumps and
+equality archives were part of the private development record and are not
+included.

@@ -19,7 +19,7 @@ fix that; they are pure functions so the tests/ unit tests can pin them.
   cgroup        a boot is INVALID when this task's cgroup already held more
                 than CGROUP_ANON_MAX_BYTES of anonymous memory, or more than
                 CGROUP_CURRENT_MAX_BYTES in total, when qemu was spawned.
-                Anonymous memory (guest RAM, agent processes) is the part
+                Anonymous memory (guest RAM, cotenant processes) is the part
                 the kernel cannot reclaim; near memory.high = 24 GiB every
                 guest fault stalls behind throttling (C.2e) and the boot stops
                 being comparable.

@@ -51,7 +51,8 @@ Masters (one sparse copy-out per arm, <= 40 MB/s, in
 
 Reference smoke (unmodified official image, asserted, 512 MB): reaches the
 console-conf prompt at 31.8 s from qemu start (`Press enter to configure.`)
-and has no SSH (no authorised key by design); recorded in `smoke/official/`.
+and has no SSH (no authorised key by design); recorded in the private
+development history.
 The official image cannot be driven headlessly, so it is reference only.
 
 ## Sample, blocks and order

@@ -1,4 +1,4 @@
-# bench -- firefox launch-timing harness (Step 3a)
+# bench -- firefox launch-timing harness
 
 Compares **how fast a snap starts** when its images are squashfs vs EROFS,
 by swapping the images mounted at `/snap/<name>/<rev>` and timing the
@@ -8,6 +8,13 @@ ones in `arms.conf`; this directory only measures them.
 Everything runs against payload set (b): firefox plus its three content
 providers (gnome-core26, gtk-common-themes, mesa-2604), installed from the
 store at exactly the payload revisions.
+
+> The early exploratory steps (Step 3a-3e, Step 6, Step S, Step 8) and their
+> result directories, and the external VM-lab create/stop helpers, are
+> **not** included in this archive.  The frozen arm definitions in
+> `arms.conf` are included.  References to them below
+> describe the development record; the scripts that are included are the
+> ones the retained results and RETEST.md use.
 
 ## Files
 
@@ -33,7 +40,7 @@ Results land in `results/step3c/<tag>/`: `runs.csv`, `meta.json`, `host.json`,
 
 ## Step 6 additions (full 12-arm matrix, mixed mount modes)
 
-Protocol: `results/step6/PROTOCOL.md` (pre-registered in the local issue).
+Protocol: `results/step6/PROTOCOL.md` (pre-registered in the private development record).
 Summary of the harness work:
 
 * **Per-arm mount mode** (`--mount-mode`): besides `loop` / `noloop` for all
@@ -63,7 +70,7 @@ Summary of the harness work:
 
 ## Step 6 amendment 1 (B.1: harness, protocols, smoke)
 
-Pre-registered in the local issue, "Step 6 amendment 1 (2026-11-30)".
+Pre-registered in the private development record, "Step 6 amendment 1 (2026-11-30)".
 Everything below was committed before any attempt-3 or session S data.
 
 * **Compress-hints semantics.**  Verified empirically and in
@@ -79,7 +86,7 @@ Everything below was committed before any attempt-3 or session S data.
 * **Arm AH** (tiered hints, set (c) only) in `arms.conf`:
   `mkfs.erofs-hintfix -zlz4hc,12:zstd,level=15 -C65536
   -Efragments,dedupe,ztailpacking --compress-hints=hints/tiered.hints`
-  plus the usual `-T/--mkfs-time/-U`.  `repack-snap.sh` refuses AH unless
+  plus the usual `-T/--mkfs-time/-U`.  `c2/repack-snapd.sh` refuses AH unless
   `PAYLOAD_SET=c`.  The guest hintfix (git tag v1.9.1 + the one-line
   ordering fix) and the host build are byte-identical in source and in
   image output.
@@ -184,7 +191,7 @@ Protocol: `results/step3e/PROTOCOL.md`.  Summary:
   (`--our-mac`, case-insensitive) **and** by qemu `-name` (`--our-name`).
   Step 3c/3d matched the MAC only; `bench/test_cotenant.py` pins the cases
   that broke (no `mac=` token, upper-case MAC, stale `mac` file) and the
-  other-agent case.
+  cotenant case.
 * **Co-tenant pause**: the pre-run gate (warm-up included) also waits until
   the other-qemu CPU% averaged over the last 10 s is `< --cotenant-max` (100
   = one full host CPU).  `wait_s` stays the total; `cotenant_wait_s` is the
@@ -210,7 +217,8 @@ Protocol and pre-registered values: `results/step3c/PROTOCOL.md`; outcome
   CPU% of qemu processes that are **not** ours (read-only `/proc`; other VMs
   are never signalled, reniced or re-pinned).  It also serves `/health`,
   `/stats`, `/gate` and `/window?since=&until=` over HTTP on
-  `127.0.0.1:<port>` and `10.77.0.1:<port>`; `run.sh` additionally opens an
+  `127.0.0.1:<port>` and `$EROFS_SNAPS_HOST_IP:<port>` (default
+  `10.0.2.2`); `run.sh` additionally opens an
   SSH reverse tunnel so the guest can reach the loopback endpoint when the
   host firewall drops the bridge address.
 * **Pause rule**: before every run (warm-up included) the guest waits until
@@ -307,8 +315,7 @@ overlay whose backing file is `bench-prep.qcow2`.
 ```
 # host
 export EROFS_VM_ROOT=$EROFS_SNAPS_WORK/vm
-cd $EROFS_VM_LAB && ./vm/new.sh erofsbench --base $EROFS_BASE_IMAGE
-./vm/stop.sh erofsbench
+# create and stop the VM with your VM lab's helpers (not included)
 qemu-img create -f qcow2 $EROFS_VM_ROOT/erofsbench/data.qcow2 12G
 cd $EROFS_SNAPS_REPO && ./vm/launch-vm.sh erofsbench     # first boot with data disk
 # copy payloads + harness in

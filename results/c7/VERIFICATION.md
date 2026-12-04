@@ -13,20 +13,21 @@ recorded below.
 
 ## 1. Plan, code and masters -- PASS
 
-* `PLAN.md` appears only in `03f2daf` (2026-12-03 15:41:56); its mtime is
-  15:41:10.  The first data boot is 15:42:10 and the first data commit
-  `333352b` is 15:50:58, so the plan precedes all data by 14 s.
+* `PLAN.md` appears only in the pre-registration commit (2026-12-03
+  15:41:56); its mtime is 15:41:10.  The first data boot is 15:42:10 and the
+  first data commit is 15:50:58, so the plan precedes all data by 14 s.
   `analyse.py`, `plan.tsv`, `sizes.tsv`, `seed-inventory.tsv`, both
   `BUILD-RECORD.md`/`seed-audit.tsv` and `probe-c7.sh` also appear only in
-  `03f2daf`; no post-data edits.
-* `c796cb8` (15:51:17, after the first session) changes only
+  that commit; no post-data edits.
+* One change after the first session (15:51:17) modifies only
   `run-sweep.py` (`psi_from_raw`) and the `psi_some`/`psi_full` columns of
   `sessions/b1-IoT-zstd/runs.csv`.  All 34 data JSONs' raw PSI lines
   reproduce those CSV values exactly; PSI is not in `analyse.py`'s
   `METRICS`, so no metric, arm or validity rule changes.
 * Masters re-hashed: IoT-xz `e6d21a4b...23b4` (mtime 15:03:25), IoT-zstd
   `0c938415...2a85` (mtime 15:34:03).  Both match `BUILD-RECORD.md`,
-  `.sha256` and `PLAN.md`, and both mtimes precede `03f2daf`.  The blobs
+  `.sha256` and `PLAN.md`, and both mtimes precede the pre-registration
+  commit.  The blobs
   actually seeded in both masters match `seed-audit.tsv` byte for byte.
 
 ## 2. Validity, replacement cap and n -- PASS

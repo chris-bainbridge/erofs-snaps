@@ -25,7 +25,7 @@
 #     fraction over the last 10 s < 0.50, and marks a run invalid if its own
 #     launch window shows steal > 5% or host busy > 0.50
 #   * an SSH reverse tunnel to 127.0.0.1:<port> is opened as a fallback path
-#     to the gate server (the bridge address 10.77.0.1 is tried first)
+#     to the gate server (the host address $host_ip is tried first)
 #
 # usage:
 #   bench/run.sh --arms A0,A1,A1b,A4 --n 3 --mode cold --seed 1
@@ -38,6 +38,7 @@
 #    warm mode needs --warmup >= 1: the priming runs of every arm block.)
 set -euo pipefail
 EROFS_SNAPS_WORK=${EROFS_SNAPS_WORK:-$HOME/erofs-snaps-work}
+host_ip=${EROFS_SNAPS_HOST_IP:-10.0.2.2}
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(dirname "$here")
 VM_ROOT=${EROFS_VM_ROOT:-$EROFS_SNAPS_WORK/vm}
@@ -239,7 +240,7 @@ trap cleanup EXIT INT TERM
 # 1 Hz host sampler + gate API; read-only /proc access to other VMs.  The
 # log stays in the session directory as host-sampler.log.
 python3 "$here/host-gate.py" --log "$outdir/host-sampler.log" \
-	--bind "127.0.0.1,10.77.0.1" --port "$gate_port" --our-mac "$mac" \
+	--bind "127.0.0.1,$host_ip" --port "$gate_port" --our-mac "$mac" \
 	--our-name "erofs-$name" --our-pid-file "$dir/qemu.pid" \
 	--residency-dir "$ram_session" \
 	--residency-files "$ram_session/qemu-block-files.json" \
@@ -454,9 +455,9 @@ fi
 sshx true || { echo "guest never answered ssh" >&2; exit 1; }
 echo "== guest $ip up: $(sshx 'uname -r')"
 
-# Path to the gate server from inside the guest: the bridge address
-# (10.77.0.1) first, and an SSH reverse tunnel on the guest's loopback as the
-# fallback in case a host firewall blocks the bridge address.
+# Path to the gate server from inside the guest: the host address
+# ($host_ip) first, and an SSH reverse tunnel on the guest's loopback as the
+# fallback in case a host firewall blocks the host address.
 ssh "${ssh_opts[@]}" -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 \
 	-R "$gate_port:127.0.0.1:$gate_port" "root@$ip" \
 	>"$outdir/gate-tunnel.log" 2>&1 &
@@ -500,7 +501,7 @@ if [[ $experiment == seed ]]; then
 		--storage $storage \
 		${manifest_arg[*]:-} \
 		--cold-min-sectors $cold_min \
-		--gate-urls http://10.77.0.1:$gate_port,http://127.0.0.1:$gate_port \
+		--gate-urls http://$host_ip:$gate_port,http://127.0.0.1:$gate_port \
 		--gate-poll $gate_poll --gate-max-wait $gate_max_wait \
 		--max-host-load $max_load --max-host-busy $max_busy \
 		--max-cotenant-pct $cotenant_max \
@@ -515,7 +516,7 @@ else
 		--warmup $warmup --profile $profile --storage $storage \
 		--cold-min-sectors $cold_min --warm-max-sectors $warm_max \
 		--settle-seconds $settle \
-		--gate-urls http://10.77.0.1:$gate_port,http://127.0.0.1:$gate_port \
+		--gate-urls http://$host_ip:$gate_port,http://127.0.0.1:$gate_port \
 		--gate-poll $gate_poll --gate-max-wait $gate_max_wait \
 		--max-host-load $max_load --max-host-busy $max_busy \
 		--max-cotenant-pct $cotenant_max \

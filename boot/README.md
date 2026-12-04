@@ -1,4 +1,4 @@
-# boot -- unattended Ubuntu Core Desktop boot measurement (Step 8)
+# boot -- unattended Ubuntu Core Desktop boot measurement
 
 Measures a **UC Desktop image boot**, first boot (install + seed) and later
 run-mode boots, with the same harness for every variant (V0 shipped, V1-V5
@@ -7,11 +7,15 @@ re-packed seed sets).  The headline numbers are the ones the user asked for
 read of every mounted snap, and memory after settling.
 
     boot/run-boots.sh --variant V0 --master /path/V0-master.img \
-        --out results/step8/pilot --first 2 --later 3 --label PILOT
+        --out "$EROFS_SNAPS_WORK/boots/pilot" --first 2 --later 3 --label PILOT
 
 One CSV row per boot (`runs.csv`), one timestamped serial log per boot
 (`logs/<variant>-<kind>-<idx>/`), plus `manifest.txt`, `image.sha256`,
 `host-sampler.log` (1 Hz contention samples) and `host-gate.log`.
+
+> The early exploratory steps (Step 3a-3e, Step 6, Step S, Step 8) and their
+> result directories are **not** included in this archive.  References to
+> them below describe the development record.
 
 ## What one boot is
 
@@ -32,7 +36,7 @@ One CSV row per boot (`runs.csv`), one timestamped serial log per boot
    `cache=unsafe` (Amendment 4a: the host rule for disposable RAM
    overlays; guest flushes are no-ops, identically for every arm), while
    the NVMe master is only the read-only backing file.  UEFI from
-   `run-qemu.sh`: `-bios /usr/share/ovmf/OVMF.fd` (no TPM: the image's gadget
+   the qemu command: `-bios /usr/share/ovmf/OVMF.fd` (no TPM: the image's gadget
    does not use FDE), display `virtio-vga-gl` + `egl-headless,gl=on`, user
    networking with `hostfwd` port 2299 for emergencies.
 3. **Serial console** (`-serial unix:...`), read by `bootrun.py`, every line

@@ -19,18 +19,19 @@ addition.
 
 ## 1. Pre-registration and commits
 
-* `d2849bd` (2026-12-02 03:36:56Z) commits PLAN.md, analyse.py, plan.tsv,
-  sizes.tsv, conns-smoke/ and run-sweep.sh.  The earliest measured boot began
-  at 03:39:32Z and the first data commit is `3557e57` at 04:13:49Z.  PASS.
+* The pre-registration commit (2026-12-02 03:36:56Z) adds PLAN.md,
+  analyse.py, plan.tsv, sizes.tsv, conns-smoke/ and run-sweep.sh.  The
+  earliest measured boot began at 03:39:32Z and the first data commit is at
+  04:13:49Z.  PASS.
 * `git log -- results/c5/PLAN.md` and `-- results/c5/analyse.py` contain only
-  `d2849bd`; `git diff d2849bd..HEAD` for PLAN.md, analyse.py, plan.tsv,
+  that commit; a diff from it to HEAD for PLAN.md, analyse.py, plan.tsv,
   sizes.tsv is empty.  No rule or analysis change after data.  PASS.
-* One post-data harness change: `00a771d` (04:23:18Z) reads plan.tsv on fd 3
+* One post-data harness change (04:23:18Z) reads plan.tsv on fd 3
   after the stdin bug.  It changes only how the runner consumes the plan, no
   rule, image or analysis; RESULTS discloses it.  The first session (b1-V5)
   ran under the buggy runner, but the bug stopped the loop, it did not alter
   any boot.  PASS.
-* `boot/`, `bench/` have no commits after `d2849bd`.  PASS.
+* `boot/`, `bench/` have no commits after the pre-registration commit.  PASS.
 
 ## 2. Validity and replacement
 
@@ -61,7 +62,8 @@ counted.  Consequences:
 * V0L has **3** genuinely MISSING sessions (b1, b2, b3), not the 4 in
   RESULTS; the validity table sums to 10 missing sessions while the text says
   9, because the attempt is counted as a missing session.
-* The 15-session partial result in the issue (32 valid) already counted the
+* The 15-session partial result in the original investigation (32 valid)
+  already counted the
   attempt; `analysis-partial.*` is the earlier 9-session pause (14 valid) and
   did not.
 
@@ -161,7 +163,7 @@ not for the reason the text gives.
    (no detected contention) raises the mean; the median is 76.9 s (-2.0% vs
    V0L).  It still fails 15%, but the sentence overstates "no seeding effect".
 7. **Memory:** the table labels MiB as MB.  Cached differs materially (V0L
-   1206 MiB vs V4 1763 / V5 1747 MiB) and is not discussed; the issue's C.5
+   1206 MiB vs V4 1763 / V5 1747 MiB) and is not discussed; the original investigation's C.5
    partial result ("memory: no difference") was wrong for Cached.
 8. **"Three times away":** 15% vs the 6.9% best effect is 2.2x, not 3x.
 9. **Labelling:** the document says "sweep complete" and the analysis files

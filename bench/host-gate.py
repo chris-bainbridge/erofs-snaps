@@ -558,7 +558,9 @@ def make_handler(max_load, max_busy, max_cotenant=100.0, residency_dir="",
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--log", required=True)
-    ap.add_argument("--bind", default="127.0.0.1,10.77.0.1",
+    ap.add_argument("--bind",
+                    default="127.0.0.1,%s"
+                    % os.environ.get("EROFS_SNAPS_HOST_IP", "10.0.2.2"),
                     help="comma-separated addresses to listen on")
     ap.add_argument("--port", type=int, default=18081)
     ap.add_argument("--our-mac", default="", help="MAC of our qemu (excluded)")

@@ -24,6 +24,7 @@ All scripts read these variables; there are no machine-specific defaults.
 | `EROFS_UCD_REPO` | ubuntu-core-desktop checkout (default `$HOME/git/ubuntu-core-desktop`) |
 | `EROFS_SNAPD_REPO` | snapd checkout (default `$HOME/git/snapd`) |
 | `EROFS_UBUNTU_IMAGE_REPO` | ubuntu-image checkout (default `$HOME/git/ubuntu-image`) |
+| `EROFS_SNAPS_HOST_IP` | host address the bench guest uses for the gate server (default `10.0.2.2`, the QEMU user-net gateway; set it to your bridge address if you use one) |
 
 Create the RAM area before starting, for example:
 
@@ -69,7 +70,7 @@ erofs-utils, the source the host tools were built from (base `bf89f13`):
     git clone https://github.com/erofs/erofs-utils.git "$EROFS_UTILS_REPO"
     cd "$EROFS_UTILS_REPO"
     git checkout -b used bf89f13
-    git am /path/to/erofs-snaps/sources/erofs-utils/patches/dedupe-90824c9/*.patch
+    git am /path/to/erofs-snaps/sources/erofs-utils/patches/fix-dedupe-secondary-alg/*.patch
 
 For a `mkfs.erofs` with the tail-corruption fix, apply
 `sources/erofs-utils/patches/fix-interlaced-ztailpacking/` to `bf89f13`

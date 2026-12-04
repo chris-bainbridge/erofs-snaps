@@ -1539,8 +1539,9 @@ def main():
     ap.add_argument("--no-settle", action="store_true")
     ap.add_argument("--host-meta", default="", help="path to host metadata JSON")
     # Step 3c contention guard (pre-registered defaults)
-    ap.add_argument("--gate-urls", default="http://10.77.0.1:18081,"
-                                           "http://127.0.0.1:18081",
+    ap.add_argument("--gate-urls",
+                    default="http://%s:18081,http://127.0.0.1:18081"
+                    % os.environ.get("EROFS_SNAPS_HOST_IP", "10.0.2.2"),
                     help="host sampler endpoints, tried in order")
     ap.add_argument("--gate-poll", type=float, default=5.0)
     ap.add_argument("--gate-max-wait", type=float, default=3600.0,

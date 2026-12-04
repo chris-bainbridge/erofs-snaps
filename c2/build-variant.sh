@@ -43,7 +43,8 @@
 #   V1-V5 the Amendment-2 arms (c2/variants.conf).
 #
 # pc-kernel is squashfs in every variant (signed grub loop-mounts it in
-# install mode; see the issue's "Bootloader constraint").
+# install mode; see the "Bootloader constraint" note in the original
+# investigation record).
 #
 # Output: $C2_OUT/<V>/<V>-master.img (V0: $EROFS_SNAPS_WORK/c1/
 # V0-gobuild.img), BUILD-RECORD.md, seed-audit.tsv, per-blob conversion

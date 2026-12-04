@@ -72,7 +72,7 @@ C2_SNAPD_SNAP=${C2_SNAPD_SNAP:-$EROFS_SNAPS_WORK/c2e/work/snapd-desktop26-erofs.
 # snapd worktree with the EROFS PoC (ours; used to build snap-bootstrap).
 C2_SNAPD_REPO=${C2_SNAPD_REPO:-$EROFS_SNAPD_REPO}
 # The patched snap-bootstrap that goes into the initramfs (built from
-# C2_SNAPD_REPO HEAD by the C.2 agent).
+# C2_SNAPD_REPO HEAD by the C.2 step).
 C2_BOOTSTRAP=${C2_BOOTSTRAP:-${C2_SCRATCH}/work/snap-bootstrap}
 # Kernel snap rebuilt with an EROFS-capable initramfs (rebuild-kernel-snap.sh).
 C2_PC_KERNEL_SNAP=${C2_PC_KERNEL_SNAP:-${C2_SCRATCH}/pc-kernel-erofs-initrd.snap}

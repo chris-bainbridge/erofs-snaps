@@ -543,8 +543,9 @@ def main():
     ap.add_argument("--host-meta", default="")
     ap.add_argument("--cold-min-sectors", type=int, default=10000)
     ap.add_argument("--interrun-seconds", type=float, default=5.0)
-    ap.add_argument("--gate-urls", default="http://10.77.0.1:18081,"
-                                           "http://127.0.0.1:18081")
+    ap.add_argument("--gate-urls",
+                    default="http://%s:18081,http://127.0.0.1:18081"
+                    % os.environ.get("EROFS_SNAPS_HOST_IP", "10.0.2.2"))
     ap.add_argument("--gate-poll", type=float, default=5.0)
     ap.add_argument("--gate-max-wait", type=float, default=3600.0)
     ap.add_argument("--max-host-load", type=float, default=16.0)
